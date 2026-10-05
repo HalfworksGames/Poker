@@ -57,6 +57,35 @@ async def fetch_issue_state(issue_id: str, config: dict) -> str | None:
     return None
 
 
+async def fetch_issue_assignee(issue_id: str, config: dict) -> str | None:
+    """Queries YouTrack REST API to fetch the current Assignee login of an issue."""
+    yt_config = config.get("youtrack", {})
+    base_url = yt_config.get("base_url")
+    token = yt_config.get("token")
+    if not base_url or not token:
+        print("[WARN] YouTrack base_url or token missing from config; cannot query assignee")
+        return None
+
+    url = f"{base_url.rstrip('/')}/api/issues/{issue_id}?fields=customFields(name,value(name))"
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/json",
+    }
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.get(url, headers=headers)
+            if resp.status_code != 200:
+                print(f"[WARN] Failed to fetch issue assignee from YouTrack (HTTP {resp.status_code}): {resp.text}")
+                return None
+            data = resp.json()
+            for field in data.get("customFields", []):
+                if field.get("name") == "Assignee":
+                    return (field.get("value") or {}).get("name")
+    except Exception as e:
+        print(f"[ERROR] Exception while fetching issue assignee from YouTrack: {e}")
+        return None
+
+
 # ---------------------------------------------------------------------------
 # On-Demand Project Poker Config (.poker.json)
 # ---------------------------------------------------------------------------
@@ -176,7 +205,7 @@ def format_assignment_prompt(
         f"State:     {state_display}\n"
         f"Event:     issueUpdated\n"
         f"Author:    {assigned_by_name} (@{assigned_by_login})\n\n"
-        f"A new issue has been assigned to you. Please review and act accordingly.\n\n"
+        f"> A new issue has been assigned to you. Please review and act accordingly.\n\n"
         f"{skills_section}"
         f"---\n\n"
         f"System Reminder:\n"
@@ -288,23 +317,47 @@ async def handle_youtrack_webhook(request: Request):
             print(f"[FILTER] Dropping issueUpdated — triggered by agent")
             return JSONResponse(content={"status": "ignored", "reason": "agent-authored", "event": event})
 
-        # Only act on an Assignee change where the new assignee is the agent
+        agent_login_lower = agent_login.lower()
+
+        # --- Detect Assignee change ---
         assignee_change = next(
             (f for f in changed_fields
              if f.get("name") == "Assignee"
-             and (f.get("value") or {}).get("login", "").lower() == agent_login.lower()),
+             and (f.get("value") or {}).get("login", "").lower() == agent_login_lower),
             None
         )
 
-        if not assignee_change:
-            print(f"[FILTER] Dropping issueUpdated — no relevant field change")
-            return JSONResponse(content={"status": "ignored", "reason": "no relevant field change", "event": event})
-
-        # Resolve state from changedFields if present, otherwise fetch from YouTrack API
-        state = next(
-            ((f.get("value") or {}).get("name") for f in changed_fields if f.get("name") == "State"),
+        # --- Detect State change ---
+        state_change_field = next(
+            (f for f in changed_fields if f.get("name") == "State"),
             None
         )
+        state_changed = state_change_field is not None
+
+        # Need the agent's login to proceed — from assignee change or current issue state
+        current_assignee = None
+        if assignee_change:
+            current_assignee = (assignee_change.get("value") or {}).get("login", "").lower()
+        elif state_changed:
+            # Assignee not in payload; fetch from YouTrack API
+            current_assignee = await fetch_issue_assignee(issue_id, config)
+            if current_assignee:
+                current_assignee = current_assignee.lower()
+                print(f"[YOUTRACK] Resolved Assignee for {issue_id}: '{current_assignee}'")
+
+        if not current_assignee or current_assignee != agent_login_lower:
+            print(f"[FILTER] Dropping issueUpdated — agent not assigned")
+            return JSONResponse(content={"status": "ignored", "reason": "agent not assigned", "event": event})
+
+        # --- Resolve the new state ---
+        state = None
+        if state_changed:
+            state = (state_change_field.get("value") or {}).get("name")
+        if state is None:
+            state = next(
+                ((f.get("value") or {}).get("name") for f in changed_fields if f.get("name") == "State"),
+                None
+            )
         if state is None:
             state = await fetch_issue_state(issue_id, config)
         print(f"[YOUTRACK] Resolved State for {issue_id}: '{state}'")
