@@ -2,6 +2,8 @@ import asyncio
 import json
 import os
 from pathlib import Path
+from datetime import datetime, timezone
+import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from starlette.background import BackgroundTask
@@ -21,33 +23,98 @@ def load_config() -> dict:
 
 
 # ---------------------------------------------------------------------------
+# YouTrack REST API Client
+# ---------------------------------------------------------------------------
+
+async def fetch_issue_state(issue_id: str, config: dict) -> str | None:
+    """Queries YouTrack REST API to fetch the current State of an issue."""
+    yt_config = config.get("youtrack", {})
+    base_url = yt_config.get("base_url")
+    token = yt_config.get("token")
+    if not base_url or not token:
+        print("[WARN] YouTrack base_url or token missing from config; cannot query issue state")
+        return None
+
+    url = f"{base_url.rstrip('/')}/api/issues/{issue_id}?fields=customFields(name,value(name))"
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/json",
+    }
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.get(url, headers=headers)
+            if resp.status_code != 200:
+                print(f"[WARN] Failed to fetch issue state from YouTrack (HTTP {resp.status_code}): {resp.text}")
+                return None
+            data = resp.json()
+            for field in data.get("customFields", []):
+                if field.get("name") == "State":
+                    return (field.get("value") or {}).get("name")
+    except Exception as e:
+        print(f"[ERROR] Exception while fetching issue state from YouTrack: {e}")
+        return None
+
+    return None
+
+
+# ---------------------------------------------------------------------------
 # Prompt formatters
 # ---------------------------------------------------------------------------
 
-def format_mention_prompt(event: str, issue_id: str, summary: str, author: str, comment_text: str) -> str:
+def format_mention_prompt(
+    timestamp: str,
+    project_id: str,
+    issue_id: str,
+    summary: str,
+    state: str | None,
+    event: str,
+    author_name: str,
+    author_login: str,
+    comment_text: str,
+) -> str:
+    state_display = state or "Unknown"
     return (
-        f"[AUTOMATED YOUTRACK NOTIFICATION]\n"
-        f"Event:  {event}\n"
-        f"Issue:  {issue_id} — \"{summary}\"\n"
-        f"\n"
-        f"User {author} mentioned you in a comment:\n"
-        f"\n"
-        f"> {comment_text}\n"
-        f"\n---\n"
-        f"System Reminder: The user is not actively monitoring this conversation. Post a comment on the issue if a response is required."
+        f"[AUTOMATED YOUTRACK NOTIFICATION]\n\n"
+        f"Timestamp: {timestamp}\n"
+        f"Project:   {project_id}\n"
+        f"Issue:     {issue_id} — \"{summary}\"\n"
+        f"State:     {state_display}\n"
+        f"Event:     {event}\n"
+        f"Author:    {author_name} (@{author_login})\n\n"
+        f"User @{author_login} mentioned you in a comment:\n\n"
+        f"> {comment_text}\n\n"
+        f"---\n\n"
+        f"System Reminder:\n"
+        f"This is an automated notification.\n"
+        f"The user is not actively monitoring this conversation.\n"
+        f"Leave a comment on the relevant issue if a response or status update is required."
     )
 
 
-def format_assignment_prompt(issue_id: str, summary: str, assigned_by: str) -> str:
+def format_assignment_prompt(
+    timestamp: str,
+    project_id: str,
+    issue_id: str,
+    summary: str,
+    state: str | None,
+    assigned_by_name: str,
+    assigned_by_login: str,
+) -> str:
+    state_display = state or "Unknown"
     return (
-        f"[AUTOMATED YOUTRACK NOTIFICATION]\n"
-        f"Event:       issueUpdated\n"
-        f"Issue:       {issue_id} — \"{summary}\"\n"
-        f"Assigned by: {assigned_by}\n"
-        f"\n"
-        f"A new issue has been assigned to you. Please review and act accordingly.\n"
-        f"\n---\n"
-        f"System Reminder: The user is not actively monitoring this conversation. Post a comment on the issue if a response is required."
+        f"[AUTOMATED YOUTRACK NOTIFICATION]\n\n"
+        f"Timestamp: {timestamp}\n"
+        f"Project:   {project_id}\n"
+        f"Issue:     {issue_id} — \"{summary}\"\n"
+        f"State:     {state_display}\n"
+        f"Event:     issueUpdated\n"
+        f"Author:    {assigned_by_name} (@{assigned_by_login})\n\n"
+        f"A new issue has been assigned to you. Please review and act accordingly.\n\n"
+        f"---\n\n"
+        f"System Reminder:\n"
+        f"This is an automated notification.\n"
+        f"The user is not actively monitoring this conversation.\n"
+        f"Leave a comment on the relevant issue if a response or status update is required."
     )
 
 
@@ -97,6 +164,7 @@ async def handle_youtrack_webhook(request: Request):
     issue_id   = payload.get("id")
     summary    = payload.get("summary", "")
     project_id = payload.get("project", {}).get("key")
+    timestamp  = payload.get("timestamp") or datetime.now(timezone.utc).isoformat()
 
     if not event or not issue_id or not project_id:
         raise HTTPException(status_code=400, detail="Missing required webhook fields (event, id, project.key)")
@@ -108,6 +176,7 @@ async def handle_youtrack_webhook(request: Request):
     project_map      = config.get("projects", {})
 
     prompt = None
+    state = None
 
     if event in COMMENT_EVENTS:
         comments = payload.get("comments", [])
@@ -127,7 +196,21 @@ async def handle_youtrack_webhook(request: Request):
             print(f"[FILTER] Dropping {event} — agent not mentioned")
             return JSONResponse(content={"status": "ignored", "reason": "agent not mentioned", "event": event})
 
-        prompt = format_mention_prompt(event, issue_id, summary, f"@{author_login} ({author_name})", comment_text)
+        # Resolve issue state from YouTrack API
+        state = await fetch_issue_state(issue_id, config)
+        print(f"[YOUTRACK] Resolved State for {issue_id}: '{state}'")
+
+        prompt = format_mention_prompt(
+            timestamp=timestamp,
+            project_id=project_id,
+            issue_id=issue_id,
+            summary=summary,
+            state=state,
+            event=event,
+            author_name=author_name,
+            author_login=author_login,
+            comment_text=comment_text,
+        )
 
     elif event == "issueUpdated":
         updated_by_login = payload.get("updatedBy", {}).get("login", "")
@@ -149,8 +232,27 @@ async def handle_youtrack_webhook(request: Request):
             print(f"[FILTER] Dropping issueUpdated — no relevant field change")
             return JSONResponse(content={"status": "ignored", "reason": "no relevant field change", "event": event})
 
-        assigned_by = payload.get("updatedBy", {}).get("fullName", "Unknown")
-        prompt = format_assignment_prompt(issue_id, summary, assigned_by)
+        # Resolve state from changedFields if present, otherwise fetch from YouTrack API
+        state = next(
+            ((f.get("value") or {}).get("name") for f in changed_fields if f.get("name") == "State"),
+            None
+        )
+        if state is None:
+            state = await fetch_issue_state(issue_id, config)
+        print(f"[YOUTRACK] Resolved State for {issue_id}: '{state}'")
+
+        assigned_by_login = payload.get("updatedBy", {}).get("login", "unknown")
+        assigned_by_name  = payload.get("updatedBy", {}).get("fullName", "Unknown")
+
+        prompt = format_assignment_prompt(
+            timestamp=timestamp,
+            project_id=project_id,
+            issue_id=issue_id,
+            summary=summary,
+            state=state,
+            assigned_by_name=assigned_by_name,
+            assigned_by_login=assigned_by_login,
+        )
 
     else:
         # commentDeleted, issueCreated, and anything unrecognised — silently ignore
@@ -164,7 +266,13 @@ async def handle_youtrack_webhook(request: Request):
         raise HTTPException(status_code=404, detail=f"Project path for '{project_id}' not found")
 
     return JSONResponse(
-        content={"status": "accepted", "event": event, "issue": issue_id, "project_path": project_path},
+        content={
+            "status": "accepted",
+            "event": event,
+            "issue": issue_id,
+            "state": state,
+            "project_path": project_path,
+        },
         background=BackgroundTask(run_agent, command_template, project_path, issue_id, prompt)
     )
 
