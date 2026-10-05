@@ -58,6 +58,60 @@ async def fetch_issue_state(issue_id: str, config: dict) -> str | None:
 
 
 # ---------------------------------------------------------------------------
+# On-Demand Project Poker Config (.poker.json)
+# ---------------------------------------------------------------------------
+
+_POKER_CONFIG_CACHE: dict[str, tuple[float, dict]] = {}
+MAX_CONFIG_CACHE_SIZE = 64
+
+
+def load_project_poker_config(project_path: str) -> dict | None:
+    """Loads <project_path>/.poker.json on demand with mtime-based in-memory caching."""
+    config_file = Path(project_path) / ".poker.json"
+    if not config_file.exists():
+        return None
+
+    try:
+        mtime = config_file.stat().st_mtime
+        if project_path in _POKER_CONFIG_CACHE:
+            cached_mtime, cached_config = _POKER_CONFIG_CACHE[project_path]
+            if cached_mtime == mtime:
+                return cached_config
+
+        with open(config_file, "r") as f:
+            config = json.load(f)
+
+        if len(_POKER_CONFIG_CACHE) >= MAX_CONFIG_CACHE_SIZE:
+            oldest_key = next(iter(_POKER_CONFIG_CACHE))
+            _POKER_CONFIG_CACHE.pop(oldest_key, None)
+
+        _POKER_CONFIG_CACHE[project_path] = (mtime, config)
+        return config
+    except Exception as e:
+        print(f"[ERROR] Failed to load .poker.json from '{project_path}': {e}")
+        return None
+
+
+def resolve_role_for_state(poker_config: dict, state: str | None) -> tuple[str, list[str]] | None:
+    """Matches ticket state against roles defined in .poker.json.
+
+    Returns (role_name, skills_list) if a matching role is found, otherwise None.
+    """
+    if not poker_config or not state:
+        return None
+
+    normalized_state = state.strip().lower()
+    roles = poker_config.get("roles", {})
+    for role_name, role_data in roles.items():
+        handled_states = role_data.get("states", [])
+        if any(s.strip().lower() == normalized_state for s in handled_states):
+            skills = role_data.get("skills", [])
+            return role_name, skills
+
+    return None
+
+
+# ---------------------------------------------------------------------------
 # Prompt formatters
 # ---------------------------------------------------------------------------
 
@@ -71,8 +125,14 @@ def format_mention_prompt(
     author_name: str,
     author_login: str,
     comment_text: str,
+    skills: list[str] | None = None,
 ) -> str:
     state_display = state or "Unknown"
+    skills_section = ""
+    if skills:
+        skills_lines = "\n".join(f"- {s}" for s in skills)
+        skills_section = f"---\n\nSuggested Skills (if available):\n{skills_lines}\n\n"
+
     return (
         f"[AUTOMATED YOUTRACK NOTIFICATION]\n\n"
         f"Timestamp: {timestamp}\n"
@@ -83,6 +143,7 @@ def format_mention_prompt(
         f"Author:    {author_name} (@{author_login})\n\n"
         f"User @{author_login} mentioned you in a comment:\n\n"
         f"> {comment_text}\n\n"
+        f"{skills_section}"
         f"---\n\n"
         f"System Reminder:\n"
         f"This is an automated notification.\n"
@@ -99,8 +160,14 @@ def format_assignment_prompt(
     state: str | None,
     assigned_by_name: str,
     assigned_by_login: str,
+    skills: list[str] | None = None,
 ) -> str:
     state_display = state or "Unknown"
+    skills_section = ""
+    if skills:
+        skills_lines = "\n".join(f"- {s}" for s in skills)
+        skills_section = f"---\n\nSuggested Skills (if available):\n{skills_lines}\n\n"
+
     return (
         f"[AUTOMATED YOUTRACK NOTIFICATION]\n\n"
         f"Timestamp: {timestamp}\n"
@@ -110,6 +177,7 @@ def format_assignment_prompt(
         f"Event:     issueUpdated\n"
         f"Author:    {assigned_by_name} (@{assigned_by_login})\n\n"
         f"A new issue has been assigned to you. Please review and act accordingly.\n\n"
+        f"{skills_section}"
         f"---\n\n"
         f"System Reminder:\n"
         f"This is an automated notification.\n"
@@ -136,20 +204,21 @@ async def run_agent(command_template: list[str], project_path: str, issue_id: st
     if not has_prompt_placeholder:
         cmd.append(prompt)
 
+    print(f"--- PROMPT ---\n{prompt}\n--------------")
     # Execute agent asynchronously with cwd set to project directory
-    process = await asyncio.create_subprocess_exec(
-        *cmd,
-        cwd=project_path,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE
-    )
-    
-    stdout, stderr = await process.communicate()
-    
-    if process.returncode == 0:
-        print(f"[SUCCESS] Agent finished task for {issue_id}")
-    else:
-        print(f"[ERROR] Agent failed on {issue_id}:\n{stderr.decode()}")
+    #process = await asyncio.create_subprocess_exec(
+    #    *cmd,
+    #    cwd=project_path,
+    #    stdout=asyncio.subprocess.PIPE,
+    #    stderr=asyncio.subprocess.PIPE
+    #)
+    #
+    #stdout, stderr = await process.communicate()
+    #
+    #if process.returncode == 0:
+    #    print(f"[SUCCESS] Agent finished task for {issue_id}")
+    #else:
+    #    print(f"[ERROR] Agent failed on {issue_id}:\n{stderr.decode()}")
 
 
 # ---------------------------------------------------------------------------
@@ -175,8 +244,19 @@ async def handle_youtrack_webhook(request: Request):
     command_template = config.get("command", ["kimi", "-p", "{prompt}"])
     project_map      = config.get("projects", {})
 
+    # Resolve project path early
+    project_path = project_map.get(project_id)
+    if not project_path or not os.path.exists(project_path):
+        print(f"[WARN] No directory mapping found for project '{project_id}'")
+        raise HTTPException(status_code=404, detail=f"Project path for '{project_id}' not found")
+
     prompt = None
     state = None
+    comment_text = None
+    author_login = None
+    author_name = None
+    assigned_by_login = None
+    assigned_by_name = None
 
     if event in COMMENT_EVENTS:
         comments = payload.get("comments", [])
@@ -200,18 +280,6 @@ async def handle_youtrack_webhook(request: Request):
         state = await fetch_issue_state(issue_id, config)
         print(f"[YOUTRACK] Resolved State for {issue_id}: '{state}'")
 
-        prompt = format_mention_prompt(
-            timestamp=timestamp,
-            project_id=project_id,
-            issue_id=issue_id,
-            summary=summary,
-            state=state,
-            event=event,
-            author_name=author_name,
-            author_login=author_login,
-            comment_text=comment_text,
-        )
-
     elif event == "issueUpdated":
         updated_by_login = payload.get("updatedBy", {}).get("login", "")
         changed_fields   = payload.get("changedFields", [])
@@ -224,7 +292,7 @@ async def handle_youtrack_webhook(request: Request):
         assignee_change = next(
             (f for f in changed_fields
              if f.get("name") == "Assignee"
-             and (f.get("value") or {}).get("login") == agent_login),
+             and (f.get("value") or {}).get("login", "").lower() == agent_login.lower()),
             None
         )
 
@@ -244,6 +312,39 @@ async def handle_youtrack_webhook(request: Request):
         assigned_by_login = payload.get("updatedBy", {}).get("login", "unknown")
         assigned_by_name  = payload.get("updatedBy", {}).get("fullName", "Unknown")
 
+    else:
+        # commentDeleted, issueCreated, and anything unrecognised — silently ignore
+        print(f"[FILTER] Dropping {event} — not actionable")
+        return JSONResponse(content={"status": "ignored", "event": event})
+
+    # On-demand .poker.json role resolution
+    poker_config = load_project_poker_config(project_path)
+    if not poker_config:
+        print(f"[FILTER] Dropping {event} — .poker.json not found in '{project_path}'")
+        return JSONResponse(content={"status": "ignored", "reason": "no .poker.json in project", "event": event, "issue": issue_id})
+
+    matched_role = resolve_role_for_state(poker_config, state)
+    if not matched_role:
+        print(f"[FILTER] Dropping {event} — state '{state}' has no responsible role in .poker.json")
+        return JSONResponse(content={"status": "ignored", "reason": f"unhandled state '{state}'", "event": event, "issue": issue_id, "state": state})
+
+    role_name, skills = matched_role
+    print(f"[ROLE] Matched role '{role_name}' with skills {skills} for state '{state}'")
+
+    if event in COMMENT_EVENTS:
+        prompt = format_mention_prompt(
+            timestamp=timestamp,
+            project_id=project_id,
+            issue_id=issue_id,
+            summary=summary,
+            state=state,
+            event=event,
+            author_name=author_name,
+            author_login=author_login,
+            comment_text=comment_text,
+            skills=skills,
+        )
+    else:
         prompt = format_assignment_prompt(
             timestamp=timestamp,
             project_id=project_id,
@@ -252,18 +353,8 @@ async def handle_youtrack_webhook(request: Request):
             state=state,
             assigned_by_name=assigned_by_name,
             assigned_by_login=assigned_by_login,
+            skills=skills,
         )
-
-    else:
-        # commentDeleted, issueCreated, and anything unrecognised — silently ignore
-        print(f"[FILTER] Dropping {event} — not actionable")
-        return JSONResponse(content={"status": "ignored", "event": event})
-
-    # Resolve project path
-    project_path = project_map.get(project_id)
-    if not project_path or not os.path.exists(project_path):
-        print(f"[WARN] No directory mapping found for project '{project_id}'")
-        raise HTTPException(status_code=404, detail=f"Project path for '{project_id}' not found")
 
     return JSONResponse(
         content={
@@ -271,6 +362,8 @@ async def handle_youtrack_webhook(request: Request):
             "event": event,
             "issue": issue_id,
             "state": state,
+            "role": role_name,
+            "skills": skills,
             "project_path": project_path,
         },
         background=BackgroundTask(run_agent, command_template, project_path, issue_id, prompt)
