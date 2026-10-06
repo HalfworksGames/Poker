@@ -3,10 +3,552 @@ import json
 import os
 from pathlib import Path
 from datetime import datetime, timezone
+from typing import Literal
 import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
-from starlette.background import BackgroundTask
+import sqlite3
+import subprocess
+import threading
+
+# ---------------------------------------------------------------------------
+# SQLite Persistence Layer (~/.cache/poker/poker.db)
+# ---------------------------------------------------------------------------
+
+DB_PATH = Path.home() / ".cache" / "poker" / "poker.db"
+_db_lock = threading.Lock()
+
+
+def _ensure_db() -> sqlite3.Connection:
+    """Create the database file and tables if they don't exist, then return a connection."""
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(DB_PATH))
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS sessions (
+            project_id     TEXT,
+            ticket_id      TEXT,
+            ticket_state   TEXT,
+            acp_session_id TEXT PRIMARY KEY,
+            created_at     TIMESTAMP,
+            last_active_at TIMESTAMP,
+            UNIQUE(project_id, ticket_id, ticket_state)
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS queue (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            project_id   TEXT,
+            ticket_id    TEXT,
+            ticket_state TEXT,
+            prompt       TEXT,
+            status       TEXT CHECK(status IN ('pending', 'running', 'completed', 'failed')),
+            enqueued_at  TIMESTAMP
+        )
+        """
+    )
+    conn.commit()
+    return conn
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def init_db() -> None:
+    """Ensure the database file and tables exist. Safe to call multiple times."""
+    with _db_lock:
+        conn = _ensure_db()
+        conn.close()
+
+
+def get_or_create_session(project_id: str, ticket_id: str, state: str, acp_session_id: str) -> str:
+    """Look up an existing ACP session by (project_id, ticket_id, ticket_state), or create it.
+
+    Uses INSERT OR IGNORE then SELECT to safely handle concurrent callers.
+    Returns the acp_session_id.
+    """
+    ts = _now_iso()
+    row = None
+    with _db_lock:
+        conn = _ensure_db()
+        try:
+            conn.execute(
+                "INSERT OR IGNORE INTO sessions (project_id, ticket_id, ticket_state, acp_session_id, created_at, last_active_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (project_id, ticket_id, state, acp_session_id, ts, ts),
+            )
+            row = conn.execute(
+                "SELECT acp_session_id FROM sessions WHERE project_id = ? AND ticket_id = ? AND ticket_state = ?",
+                (project_id, ticket_id, state),
+            ).fetchone()
+        finally:
+            conn.close()
+    return row[0] if row else acp_session_id
+
+
+def update_session_active(project_id: str, ticket_id: str, state: str, acp_session_id: str) -> None:
+    """Update the last_active_at timestamp for a session."""
+    ts = _now_iso()
+    with _db_lock:
+        conn = _ensure_db()
+        try:
+            conn.execute(
+                "UPDATE sessions SET last_active_at = ? WHERE project_id = ? AND ticket_id = ? AND ticket_state = ?",
+                (ts, project_id, ticket_id, state),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def enqueue_event(project_id: str, ticket_id: str, ticket_state: str, prompt: str, status: str = "pending") -> int:
+    """Insert an event into the queue. Returns the queue item id."""
+    ts = _now_iso()
+    with _db_lock:
+        conn = _ensure_db()
+        try:
+            cursor = conn.execute(
+                "INSERT INTO queue (project_id, ticket_id, ticket_state, prompt, status, enqueued_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (project_id, ticket_id, ticket_state, prompt, status, ts),
+            )
+            conn.commit()
+            return cursor.lastrowid
+        finally:
+            conn.close()
+
+
+def dequeue_next_event(project_id: str) -> tuple | None:
+    """Atomically return the oldest pending event for a project and mark it running.
+
+    Returns (id, project_id, ticket_id, ticket_state, prompt) or None if queue is empty.
+    """
+    row = None
+    with _db_lock:
+        conn = _ensure_db()
+        try:
+            row = conn.execute(
+                "SELECT id, project_id, ticket_id, ticket_state, prompt FROM queue WHERE project_id = ? AND status = 'pending' ORDER BY id ASC LIMIT 1",
+                (project_id,),
+            ).fetchone()
+            if row:
+                conn.execute(
+                    "UPDATE queue SET status = 'running' WHERE id = ?",
+                    (row[0],),
+                )
+                conn.commit()
+        finally:
+            conn.close()
+    if row:
+        return (row[0], row[1], row[2], row[3], row[4])
+    return None
+
+
+def update_queue_status(queue_id: int, status: Literal["pending", "running", "completed", "failed"]) -> None:
+    """Update the status of a queue item."""
+    with _db_lock:
+        conn = _ensure_db()
+        try:
+            conn.execute("UPDATE queue SET status = ? WHERE id = ?", (status, queue_id))
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def get_pending_count(project_id: str) -> int:
+    """Return the count of pending events for a project (useful for logging)."""
+    row = None
+    with _db_lock:
+        conn = _ensure_db()
+        try:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM queue WHERE project_id = ? AND status = 'pending'",
+                (project_id,),
+            ).fetchone()
+        finally:
+            conn.close()
+    return row[0] if row else 0
+
+
+# ---------------------------------------------------------------------------
+# Project Lock Manager & Queue Worker
+# ---------------------------------------------------------------------------
+
+_lock_manager: ProjectLockManager | None = None
+_lock_manager_init_lock = threading.Lock()
+
+
+class ProjectLockManager:
+    """Manages per-project asyncio locks for sequential execution.
+
+    Only one active agent turn may execute inside a project repository
+    at any given time. Parallel agent runs in the same repository are
+    explicitly forbidden.
+    """
+
+    def __init__(self) -> None:
+        self._locks: dict[str, asyncio.Lock] = {}
+        self._lock: asyncio.Lock | None = None  # created lazily in get_lock()
+
+    async def get_lock(self, project_id: str) -> asyncio.Lock:
+        if self._lock is None:
+            self._lock = asyncio.Lock()
+        async with self._lock:
+            if project_id not in self._locks:
+                self._locks[project_id] = asyncio.Lock()
+            return self._locks[project_id]
+
+
+def _get_lock_manager() -> ProjectLockManager:
+    """Lazy-initialise the global lock manager (avoids event-loop issues at import time)."""
+    global _lock_manager
+    with _lock_manager_init_lock:
+        if _lock_manager is None:
+            _lock_manager = ProjectLockManager()
+        return _lock_manager
+
+
+# Tracks which projects currently have an active queue-worker loop.
+_queue_workers: dict[str, asyncio.Task] = {}
+_worker_spawn_lock = asyncio.Lock()  # guards _queue_workers mutations
+
+
+async def drain_queue(project_id: str) -> None:
+    """Drain pending events for a project in FIFO order.
+
+    Runs the queue-worker loop for *project_id*: dequeues each pending event,
+    runs the agent, and updates the queue status before moving to the next.
+    """
+    lock = await _get_lock_manager().get_lock(project_id)
+    print(f"[QUEUE] Starting drain loop for project '{project_id}'")
+    try:
+        # Reset any 'running' items (from crash) to 'pending' before draining.
+        conn = _ensure_db()
+        try:
+            conn.execute(
+                "UPDATE queue SET status = 'pending' WHERE status = 'running' AND project_id = ?",
+                (project_id,),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        async with lock:
+            while True:
+                event = dequeue_next_event(project_id)
+                if event is None:
+                    break
+
+                queue_id, evt_project_id, ticket_id, ticket_state, prompt = event
+                print(f"[QUEUE] Processing queue item {queue_id} for {ticket_id}")
+
+                try:
+                    await run_agent(
+                        ticket_id,
+                        prompt,
+                        project_id,
+                        ticket_id,
+                        ticket_state,
+                    )
+                    update_queue_status(queue_id, "completed")
+                    print(f"[QUEUE] Completed queue item {queue_id} for {ticket_id}")
+                except Exception:
+                    update_queue_status(queue_id, "failed")
+                    print(f"[QUEUE] Failed queue item {queue_id} for {ticket_id} — continuing to next")
+
+            print(f"[QUEUE] Drain loop finished for project '{project_id}' — queue empty")
+    finally:
+        async with _worker_spawn_lock:
+            _queue_workers.pop(project_id, None)
+
+
+async def recover_pending_queue() -> None:
+    """Find all pending queue items for all projects and kick off workers.
+
+    Called at server startup to recover work that was in-flight before
+    the server was shut down.
+    """
+    print("[QUEUE] Recovering pending queue items from previous run…")
+    with _db_lock:
+        conn = _ensure_db()
+        rows = conn.execute(
+            "SELECT DISTINCT project_id FROM queue WHERE status IN ('pending', 'running')"
+        ).fetchall()
+    project_ids = [r[0] for r in rows]
+    if not project_ids:
+        print("[QUEUE] No pending items to recover.")
+        return
+
+    for pid in project_ids:
+        print(f"[QUEUE] Scheduling recovery drain for project '{pid}'")
+        asyncio.create_task(drain_queue(pid))
+
+
+async def start_queue_worker(project_id: str) -> None:
+    """Start (or re-use) a queue worker for the given project.
+
+    If a worker is already running for this project this call is a no-op
+    — the existing loop will pick up new items on its next dequeue check.
+    """
+    async with _worker_spawn_lock:
+        if project_id in _queue_workers:
+            print(f"[QUEUE] Worker already running for project '{project_id}'")
+            return
+        task = asyncio.create_task(drain_queue(project_id))
+        _queue_workers[project_id] = task
+        print(f"[QUEUE] Started queue worker task for project '{project_id}' (task={task.get_name()})")
+
+
+# ---------------------------------------------------------------------------
+# ACP Client Implementation (Kimi)
+# ---------------------------------------------------------------------------
+
+
+class ACPClient:
+    """Lightweight async ACP client communicating with Kimi via subprocess stdio JSON-RPC.
+
+    The client manages a single subprocess whose stdio carries a JSON-RPC 2.0
+    protocol.  It provides methods to initialise the connection, create / load
+    sessions, send prompts (blocking until the agent finishes), and inject
+    mid-turn steering messages.
+    """
+
+    # JSON-RPC method names used by the ACP protocol.
+    _INIT          = "initialize"
+    _SESSION_NEW   = "session/new"
+    _SESSION_LOAD  = "session/load"
+    _PROMPT        = "session/prompt"
+    _MESSAGE       = "session/message"
+
+    def __init__(self, command: list[str]) -> None:
+        """Create the client. *command* is the subprocess command to launch Kimi in ACP mode."""
+        self._command = command
+        self._process: subprocess.Process | None = None
+        self._acp_session_id: str | None = None
+        self._reader: asyncio.StreamReader | None = None
+        self._write_loop: asyncio.AbstractEventLoop | None = None
+        self._request_id: int = 0
+        self._pending_responses: dict[int, asyncio.Future] = {}
+        self._lock = asyncio.Lock()
+        self._reader_task: asyncio.Task[None] | None = None
+
+    # -- lifecycle ----------------------------------------------------------
+
+    async def initialize(self) -> None:
+        """Start the subprocess and perform the JSON-RPC initialisation handshake."""
+        self._process = await asyncio.create_subprocess_exec(
+            *self._command,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+        )
+        assert self._process.stdin is not None
+        assert self._process.stdout is not None
+        self._reader = asyncio.StreamReader()
+        protocol = asyncio.StreamReaderProtocol(self._reader)
+        loop = asyncio.get_running_loop()
+        await loop.connect_read_pipeline(lambda: protocol, self._process.stdout)  # type: ignore[arg-type]
+        self._write_loop = loop
+
+        # Background task that reads incoming JSON-RPC messages.
+        self._reader_task = asyncio.create_task(self._read_loop())
+
+        # Handshake
+        await self._request("initialize", {})
+        await self._request("notifications/initialized", {})
+
+    async def close(self) -> None:
+        """Terminate the subprocess and clean up resources."""
+        if self._reader_task:
+            self._reader_task.cancel()
+            try:
+                await self._reader_task
+            except asyncio.CancelledError:
+                pass
+            self._reader_task = None
+
+        if self._process and self._process.returncode is None:
+            self._process.terminate()
+            try:
+                await asyncio.wait_for(self._process.wait(), timeout=5.0)
+            except asyncio.TimeoutError:
+                self._process.kill()
+                await self._process.wait()
+
+    # -- internal helpers ---------------------------------------------------
+
+    async def _read_loop(self) -> None:
+        """Read JSON-RPC responses/notifications from stdout."""
+        assert self._reader is not None
+        while True:
+            line = await self._reader.readline()
+            if not line:
+                break  # EOF — subprocess exited
+            try:
+                message = json.loads(line.decode("utf-8"))
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                continue
+            req_id = message.get("id")
+            if req_id and req_id in self._pending_responses:
+                future = self._pending_responses[req_id]
+                if not future.done():
+                    if "error" in message:
+                        future.set_exception(Exception(message["error"]))
+                    else:
+                        future.set_result(message.get("result", {}))
+
+    async def _request(self, method: str, params: dict | None = None) -> dict:
+        """Send a JSON-RPC request and wait for the corresponding response."""
+        async with self._lock:
+            self._request_id += 1
+            req_id = self._request_id
+            future: asyncio.Future[dict] = asyncio.get_event_loop().create_future()
+            self._pending_responses[req_id] = future
+            payload = {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": method,
+                "params": params or {},
+            }
+            request_line = json.dumps(payload) + "\n"
+            loop = self._write_loop or asyncio.get_running_loop()
+            assert self._process is not None and self._process.stdin is not None
+            await loop.run_in_executor(None, self._process.stdin.write, request_line.encode("utf-8"))  # type: ignore[arg-type]
+            await loop.run_in_executor(None, self._process.stdin.flush)  # type: ignore[arg-type]
+
+        # Release lock so _read_loop can process responses
+        try:
+            response = await asyncio.wait_for(future, timeout=300.0)
+        except asyncio.TimeoutError:
+            self._pending_responses.pop(req_id, None)
+            raise RuntimeError(f"ACP request '{method}' (id={req_id}) timed out")
+
+        self._pending_responses.pop(req_id, None)
+        if "error" in response:
+            raise RuntimeError(f"ACP error {req_id}: {response['error']}")
+        return response
+
+    # -- public API ---------------------------------------------------------
+
+    @property
+    def acp_session_id(self) -> str | None:
+        return self._acp_session_id
+
+    async def create_session(self, session_id: str | None = None) -> str:
+        """Create a new ACP session (or load an existing one) and return its ID."""
+        if session_id:
+            result = await self._request(self._SESSION_LOAD, {"sessionId": session_id})
+        else:
+            result = await self._request(self._SESSION_NEW)
+        self._acp_session_id = result.get("sessionId") or session_id or str(self._request_id)
+        return self._acp_session_id  # type: ignore[return-value]
+
+    async def send_prompt(self, prompt: str) -> None:
+        """Send a prompt to the current session and wait for the agent to finish."""
+        if not self._acp_session_id:
+            raise RuntimeError("No ACP session — call create_session() first")
+        await self._request(
+            self._PROMPT,
+            {"sessionId": self._acp_session_id, "prompt": prompt},
+        )
+
+    async def inject_message(self, message: str) -> None:
+        """Inject a steering message into the active session without aborting the turn."""
+        if not self._acp_session_id:
+            raise RuntimeError("No ACP session — cannot inject message")
+        await self._request(
+            self._MESSAGE,
+            {"sessionId": self._acp_session_id, "message": message},
+        )
+
+
+# ---------------------------------------------------------------------------
+# Session Manager
+# ---------------------------------------------------------------------------
+
+
+class SessionManager:
+    """Manages ACP sessions mapped to ``(project_id, ticket_id, ticket_state)`` tuples.
+
+    The database holds the durable *session_id → acp_session_id* mapping.
+    *active_sessions* tracks which sessions currently have an alive ACP client
+    so that the webhook handler can distinguish "agent working" from "agent idle".
+    """
+
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = db_path
+        self.active_sessions: dict[str, ACPClient] = {}
+
+    # -- public API ---------------------------------------------------------
+
+    async def get_or_create_acp_session(
+        self, project_id: str, ticket_id: str, state: str, client: ACPClient,
+    ) -> str:
+        """Return an existing *acp_session_id* or create a new one for the tuple."""
+        existing = get_or_create_session(
+            project_id, ticket_id, state,
+            client.acp_session_id or "",
+        )
+        if existing and existing in self.active_sessions:
+            return existing
+
+        # No active session — create a new one.
+        acp_id = await client.create_session()
+        get_or_create_session(
+            project_id, ticket_id, state, acp_id,
+        )
+        return acp_id
+
+    def get_active_client(self, acp_session_id: str) -> ACPClient | None:
+        """Return the active ACP client for a session, or *None*."""
+        return self.active_sessions.get(acp_session_id)
+
+    def register_active(self, acp_session_id: str, client: ACPClient) -> None:
+        """Mark a session as actively running an agent turn."""
+        self.active_sessions[acp_session_id] = client
+
+    def unregister_active(self, acp_session_id: str) -> None:
+        """Mark a session as no longer running an agent turn."""
+        self.active_sessions.pop(acp_session_id, None)
+
+    def is_session_active(self, project_id: str, ticket_id: str, state: str) -> bool:
+        """Check whether a ticket has an active ACP session right now."""
+        row = None
+        with _db_lock:
+            conn = _ensure_db()
+            try:
+                row = conn.execute(
+                    "SELECT acp_session_id FROM sessions WHERE project_id = ? AND ticket_id = ? AND ticket_state = ?",
+                    (project_id, ticket_id, state),
+                ).fetchone()
+            finally:
+                conn.close()
+        if not row:
+            return False
+        return row[0] in self.active_sessions if row[0] else False
+
+
+# ---------------------------------------------------------------------------
+# Global ACP client instances
+# ---------------------------------------------------------------------------
+
+acp_client: ACPClient | None = None
+acp_session_manager: SessionManager | None = None
+_project_path_map: dict[str, str] = {}
+
+
+async def init_acp() -> None:
+    """Start the global ACP client and session manager."""
+    global acp_client, acp_session_manager, _project_path_map
+    config = load_config()
+    command = config.get("acp", {}).get("command", ["kimi", "--acp"])
+    _project_path_map = config.get("projects", {})
+    acp_client = ACPClient(command)
+    acp_session_manager = SessionManager(DB_PATH)
+    await acp_client.initialize()
+    print("[ACP] Client initialised and handshake complete.")
+
 
 app = FastAPI()
 
@@ -53,8 +595,6 @@ async def fetch_issue_state(issue_id: str, config: dict) -> str | None:
     except Exception as e:
         print(f"[ERROR] Exception while fetching issue state from YouTrack: {e}")
         return None
-
-    return None
 
 
 async def fetch_issue_assignee(issue_id: str, config: dict) -> str | None:
@@ -219,35 +759,39 @@ def format_assignment_prompt(
 # Background task
 # ---------------------------------------------------------------------------
 
-async def run_agent(command_template: list[str], project_path: str, issue_id: str, prompt: str):
-    """Executes the agent CLI in the target project directory without blocking HTTP response."""
-    # Build actual command line
-    cmd = []
-    has_prompt_placeholder = False
-    for arg in command_template:
-        if "{prompt}" in arg:
-            cmd.append(arg.replace("{prompt}", prompt))
-            has_prompt_placeholder = True
-        else:
-            cmd.append(arg)
-    if not has_prompt_placeholder:
-        cmd.append(prompt)
+async def run_agent(
+    issue_id: str,
+    prompt: str,
+    project_id: str,
+    ticket_id: str,
+    state: str,
+) -> None:
+    """Send *prompt* to the ACP client for the given (project, ticket, state) tuple.
 
-    print(f"--- PROMPT ---\n{prompt}\n--------------")
-    # Execute agent asynchronously with cwd set to project directory
-    #process = await asyncio.create_subprocess_exec(
-    #    *cmd,
-    #    cwd=project_path,
-    #    stdout=asyncio.subprocess.PIPE,
-    #    stderr=asyncio.subprocess.PIPE
-    #)
-    #
-    #stdout, stderr = await process.communicate()
-    #
-    #if process.returncode == 0:
-    #    print(f"[SUCCESS] Agent finished task for {issue_id}")
-    #else:
-    #    print(f"[ERROR] Agent failed on {issue_id}:\n{stderr.decode()}")
+    Uses the global *acp_client* and *acp_session_manager* to create or reuse
+    an ACP session, then sends the prompt and waits for the agent to finish.
+    """
+    if not acp_client or not acp_session_manager:
+        raise RuntimeError("ACP client not initialised — call init_acp() first")
+
+    # Get or create an ACP session for this (project, ticket, state) tuple.
+    acp_session_id = await acp_session_manager.get_or_create_acp_session(
+        project_id, ticket_id, state, acp_client,
+    )
+    client = acp_session_manager.get_active_client(acp_session_id) or acp_client
+
+    print(f"--- PROMPT (ACP session {acp_session_id}) ---\n{prompt}\n------------------------------------------------")
+
+    # Register this session as active while the agent runs.
+    acp_session_manager.register_active(acp_session_id, client)
+
+    try:
+        await client.send_prompt(prompt)
+    finally:
+        acp_session_manager.unregister_active(acp_session_id)
+
+    update_session_active(project_id, ticket_id, state, acp_session_id)
+    print(f"[ACP] Agent finished for {issue_id} (session {acp_session_id})")
 
 
 # ---------------------------------------------------------------------------
@@ -267,11 +811,10 @@ async def handle_youtrack_webhook(request: Request):
     if not event or not issue_id or not project_id:
         raise HTTPException(status_code=400, detail="Missing required webhook fields (event, id, project.key)")
 
-    config           = load_config()
-    agent_login      = config.get("agent_login", "")
-    agent_mention    = config.get("agent_mention", f"@{agent_login}")
-    command_template = config.get("command", ["kimi", "-p", "{prompt}"])
-    project_map      = config.get("projects", {})
+    config       = load_config()
+    agent_login  = config.get("agent_login", "")
+    agent_mention = config.get("agent_mention", f"@{agent_login}")
+    project_map  = config.get("projects", {})
 
     # Resolve project path early
     project_path = project_map.get(project_id)
@@ -409,9 +952,41 @@ async def handle_youtrack_webhook(request: Request):
             skills=skills,
         )
 
+    # Mid-turn steering: if an ACP session is active for this ticket, inject
+    # the message directly instead of queuing it.
+    if (
+        acp_client
+        and acp_session_manager
+        and acp_session_manager.is_session_active(project_id, issue_id, state)
+    ):
+        try:
+            session_id = await acp_session_manager.get_or_create_acp_session(
+                project_id, issue_id, state, acp_client,
+            )
+            active_client = acp_session_manager.get_active_client(session_id)
+            if active_client:
+                await active_client.inject_message(prompt)
+                print(f"[ACP] Injected steering message for {issue_id} (project={project_id})")
+                return JSONResponse(
+                    content={
+                        "status": "injected",
+                        "event": event,
+                        "issue": issue_id,
+                    },
+                )
+        except Exception:
+            print(f"[WARN] Mid-turn injection failed for {issue_id} — falling back to queue")
+
+    # Enqueue the event and kick off the project's queue worker.
+    # The webhook returns immediately; actual agent execution happens in drain_queue.
+    queue_id = enqueue_event(project_id, issue_id, state, prompt, "pending")
+    print(f"[QUEUE] Enqueued event {queue_id} for {issue_id} (project={project_id})")
+    asyncio.create_task(start_queue_worker(project_id))
+
     return JSONResponse(
         content={
-            "status": "accepted",
+            "status": "queued",
+            "queue_id": queue_id,
             "event": event,
             "issue": issue_id,
             "state": state,
@@ -419,8 +994,29 @@ async def handle_youtrack_webhook(request: Request):
             "skills": skills,
             "project_path": project_path,
         },
-        background=BackgroundTask(run_agent, command_template, project_path, issue_id, prompt)
     )
+
+
+# ---------------------------------------------------------------------------
+# Server startup hook
+# ---------------------------------------------------------------------------
+
+from contextlib import asynccontextmanager
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    """Called once on server startup — initialise persistence and the ACP client."""
+    init_db()
+    await init_acp()
+    await recover_pending_queue()
+    yield
+    print("[SERVER] Shutting down — all queue workers will finish current events.")
+    if acp_client:
+        await acp_client.close()
+
+
+app.router.lifespan_context = lifespan
 
 
 if __name__ == "__main__":
