@@ -172,6 +172,20 @@ def get_pending_count(project_id: str) -> int:
     return row[0] if row else 0
 
 
+def _lookup_session_id(project_id: str, ticket_id: str, state: str) -> str | None:
+    """Return the acp_session_id for a (project_id, ticket_id, state) tuple, or None."""
+    with _db_lock:
+        conn = _ensure_db()
+        try:
+            row = conn.execute(
+                "SELECT acp_session_id FROM sessions WHERE project_id = ? AND ticket_id = ? AND ticket_state = ?",
+                (project_id, ticket_id, state),
+            ).fetchone()
+            return row[0] if row else None
+        finally:
+            conn.close()
+
+
 # ---------------------------------------------------------------------------
 # Project Lock Manager & Queue Worker
 # ---------------------------------------------------------------------------
@@ -224,18 +238,18 @@ async def drain_queue(project_id: str) -> None:
     lock = await _get_lock_manager().get_lock(project_id)
     print(f"[QUEUE] Starting drain loop for project '{project_id}'")
     try:
-        # Reset any 'running' items (from crash) to 'pending' before draining.
-        conn = _ensure_db()
-        try:
-            conn.execute(
-                "UPDATE queue SET status = 'pending' WHERE status = 'running' AND project_id = ?",
-                (project_id,),
-            )
-            conn.commit()
-        finally:
-            conn.close()
-
         async with lock:
+            # Reset any 'running' items (from crash) to 'pending' before draining.
+            conn = _ensure_db()
+            try:
+                conn.execute(
+                    "UPDATE queue SET status = 'pending' WHERE status = 'running' AND project_id = ?",
+                    (project_id,),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
             while True:
                 event = dequeue_next_event(project_id)
                 if event is None:
@@ -479,6 +493,7 @@ class SessionManager:
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
         self.active_sessions: dict[str, ACPClient] = {}
+        self._session_lock = asyncio.Lock()
 
     # -- public API ---------------------------------------------------------
 
@@ -486,19 +501,20 @@ class SessionManager:
         self, project_id: str, ticket_id: str, state: str, client: ACPClient,
     ) -> str:
         """Return an existing *acp_session_id* or create a new one for the tuple."""
-        existing = get_or_create_session(
-            project_id, ticket_id, state,
-            client.acp_session_id or "",
-        )
-        if existing and existing in self.active_sessions:
-            return existing
+        async with self._session_lock:
+            existing = get_or_create_session(
+                project_id, ticket_id, state,
+                client.acp_session_id or "",
+            )
+            if existing and existing in self.active_sessions:
+                return existing
 
-        # No active session — create a new one.
-        acp_id = await client.create_session()
-        get_or_create_session(
-            project_id, ticket_id, state, acp_id,
-        )
-        return acp_id
+            # No active session — create a new one.
+            acp_id = await client.create_session()
+            get_or_create_session(
+                project_id, ticket_id, state, acp_id,
+            )
+            return acp_id
 
     def get_active_client(self, acp_session_id: str) -> ACPClient | None:
         """Return the active ACP client for a session, or *None*."""
@@ -960,20 +976,21 @@ async def handle_youtrack_webhook(request: Request):
         and acp_session_manager.is_session_active(project_id, issue_id, state)
     ):
         try:
-            session_id = await acp_session_manager.get_or_create_acp_session(
-                project_id, issue_id, state, acp_client,
-            )
-            active_client = acp_session_manager.get_active_client(session_id)
-            if active_client:
-                await active_client.inject_message(prompt)
-                print(f"[ACP] Injected steering message for {issue_id} (project={project_id})")
-                return JSONResponse(
-                    content={
-                        "status": "injected",
-                        "event": event,
-                        "issue": issue_id,
-                    },
-                )
+            # Look up the existing session ID directly (don't use get_or_create_acp_session
+            # which could create a new session between the active check and here).
+            session_id = _lookup_session_id(project_id, issue_id, state)
+            if session_id:
+                active_client = acp_session_manager.get_active_client(session_id)
+                if active_client:
+                    await active_client.inject_message(prompt)
+                    print(f"[ACP] Injected steering message for {issue_id} (project={project_id})")
+                    return JSONResponse(
+                        content={
+                            "status": "injected",
+                            "event": event,
+                            "issue": issue_id,
+                        },
+                    )
         except Exception:
             print(f"[WARN] Mid-turn injection failed for {issue_id} — falling back to queue")
 
