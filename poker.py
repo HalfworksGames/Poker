@@ -1,4 +1,5 @@
 import asyncio
+import functools
 import json
 import os
 from pathlib import Path
@@ -551,15 +552,13 @@ class SessionManager:
 
 acp_client: ACPClient | None = None
 acp_session_manager: SessionManager | None = None
-_project_path_map: dict[str, str] = {}
 
 
 async def init_acp() -> None:
     """Start the global ACP client and session manager."""
-    global acp_client, acp_session_manager, _project_path_map
+    global acp_client, acp_session_manager
     config = load_config()
     command = config.get("acp", {}).get("command", ["kimi", "--acp"])
-    _project_path_map = config.get("projects", {})
     acp_client = ACPClient(command)
     acp_session_manager = SessionManager(DB_PATH)
     await acp_client.initialize()
@@ -572,6 +571,7 @@ CONFIG_PATH    = Path("config.json")
 COMMENT_EVENTS = {"commentAdded", "commentUpdated"}
 
 
+@functools.lru_cache(maxsize=None)
 def load_config() -> dict:
     if not CONFIG_PATH.exists():
         return {}
