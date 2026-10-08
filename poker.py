@@ -370,8 +370,12 @@ class ACPClient:
         self._reader_task = asyncio.create_task(self._read_loop())
 
         # Handshake
-        await self._request("initialize", {})
-        await self._request("notifications/initialized", {})
+        try:
+            await self._request("initialize", {})
+            await self._request("notifications/initialized", {})
+        except Exception:
+            await self.close()
+            raise
 
     async def close(self) -> None:
         """Terminate the subprocess and clean up resources."""
@@ -412,6 +416,10 @@ class ACPClient:
                         future.set_exception(Exception(message["error"]))
                     else:
                         future.set_result(message.get("result", {}))
+            elif not req_id:
+                print(f"[ACP] Unmatched notification: {message}")
+            else:
+                print(f"[ACP] Unmatched message (id={req_id}): {message}")
 
     async def _request(self, method: str, params: dict | None = None) -> dict:
         """Send a JSON-RPC request and wait for the corresponding response."""
@@ -512,7 +520,7 @@ class SessionManager:
 
             # No active session — create a new one.
             acp_id = await client.create_session()
-            get_or_create_session(
+            update_session_active(
                 project_id, ticket_id, state, acp_id,
             )
             return acp_id
@@ -571,7 +579,7 @@ CONFIG_PATH    = Path("config.json")
 COMMENT_EVENTS = {"commentAdded", "commentUpdated"}
 
 
-@functools.lru_cache(maxsize=None)
+@functools.lru_cache(maxsize=64)
 def load_config() -> dict:
     if not CONFIG_PATH.exists():
         return {}
@@ -646,31 +654,16 @@ async def fetch_issue_assignee(issue_id: str, config: dict) -> str | None:
 # On-Demand Project Poker Config (.poker.json)
 # ---------------------------------------------------------------------------
 
-_POKER_CONFIG_CACHE: dict[str, tuple[float, dict]] = {}
-MAX_CONFIG_CACHE_SIZE = 64
-
-
+@functools.lru_cache(maxsize=64)
 def load_project_poker_config(project_path: str) -> dict | None:
-    """Loads <project_path>/.poker.json on demand with mtime-based in-memory caching."""
+    """Loads <project_path>/.poker.json on demand with LRU caching."""
     config_file = Path(project_path) / ".poker.json"
     if not config_file.exists():
         return None
 
     try:
-        mtime = config_file.stat().st_mtime
-        if project_path in _POKER_CONFIG_CACHE:
-            cached_mtime, cached_config = _POKER_CONFIG_CACHE[project_path]
-            if cached_mtime == mtime:
-                return cached_config
-
         with open(config_file, "r") as f:
             config = json.load(f)
-
-        if len(_POKER_CONFIG_CACHE) >= MAX_CONFIG_CACHE_SIZE:
-            oldest_key = next(iter(_POKER_CONFIG_CACHE))
-            _POKER_CONFIG_CACHE.pop(oldest_key, None)
-
-        _POKER_CONFIG_CACHE[project_path] = (mtime, config)
         return config
     except Exception as e:
         print(f"[ERROR] Failed to load .poker.json from '{project_path}': {e}")
@@ -716,7 +709,7 @@ def format_mention_prompt(
     skills_section = ""
     if skills:
         skills_lines = "\n".join(f"- {s}" for s in skills)
-        skills_section = f"---\n\nSuggested Skills (if available):\n{skills_lines}\n\n"
+        skills_section = f"---\n\nSuggested Skills (if available):\n{skills_lines}\n"
 
     return (
         f"[AUTOMATED YOUTRACK NOTIFICATION]\n\n"
@@ -751,7 +744,7 @@ def format_assignment_prompt(
     skills_section = ""
     if skills:
         skills_lines = "\n".join(f"- {s}" for s in skills)
-        skills_section = f"---\n\nSuggested Skills (if available):\n{skills_lines}\n\n"
+        skills_section = f"---\n\nSuggested Skills (if available):\n{skills_lines}\n"
 
     return (
         f"[AUTOMATED YOUTRACK NOTIFICATION]\n\n"
@@ -776,10 +769,10 @@ def format_assignment_prompt(
 # ---------------------------------------------------------------------------
 
 async def run_agent(
-    issue_id: str,
+    ticket_id: str,
     prompt: str,
     project_id: str,
-    ticket_id: str,
+    issue_id: str,
     state: str,
 ) -> None:
     """Send *prompt* to the ACP client for the given (project, ticket, state) tuple.
@@ -828,8 +821,9 @@ async def handle_youtrack_webhook(request: Request):
         raise HTTPException(status_code=400, detail="Missing required webhook fields (event, id, project.key)")
 
     config       = load_config()
-    agent_login  = config.get("agent_login", "")
-    agent_mention = config.get("agent_mention", f"@{agent_login}")
+    agent_config = config.get("agent", {})
+    agent_login = agent_config.get("login", "")
+    agent_mention = agent_config.get("mention", f"@{agent_login}")
     project_map  = config.get("projects", {})
 
     # Resolve project path early
