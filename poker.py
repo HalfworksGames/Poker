@@ -78,7 +78,7 @@ def get_or_create_session(project_id: str, ticket_id: str, state: str, acp_sessi
         conn = _ensure_db()
         try:
             conn.execute(
-                "INSERT OR IGNORE INTO sessions (project_id, ticket_id, ticket_state, acp_session_id, created_at, last_active_at) VALUES (?, ?, ?, ?, ?, ?)",
+                "INSERT OR REPLACE INTO sessions (project_id, ticket_id, ticket_state, acp_session_id, created_at, last_active_at) VALUES (?, ?, ?, ?, ?, ?)",
                 (project_id, ticket_id, state, acp_session_id, ts, ts),
             )
             row = conn.execute(
@@ -709,7 +709,7 @@ def format_mention_prompt(
     skills_section = ""
     if skills:
         skills_lines = "\n".join(f"- {s}" for s in skills)
-        skills_section = f"---\n\nSuggested Skills (if available):\n{skills_lines}\n"
+        skills_section = f"Suggested Skills (if available):\n{skills_lines}\n"
 
     return (
         f"[AUTOMATED YOUTRACK NOTIFICATION]\n\n"
@@ -722,7 +722,7 @@ def format_mention_prompt(
         f"User @{author_login} mentioned you in a comment:\n\n"
         f"> {comment_text}\n\n"
         f"{skills_section}"
-        f"---\n\n"
+        f"\n---\n\n"
         f"System Reminder:\n"
         f"This is an automated notification.\n"
         f"The user is not actively monitoring this conversation.\n"
@@ -744,7 +744,7 @@ def format_assignment_prompt(
     skills_section = ""
     if skills:
         skills_lines = "\n".join(f"- {s}" for s in skills)
-        skills_section = f"---\n\nSuggested Skills (if available):\n{skills_lines}\n"
+        skills_section = f"Suggested Skills (if available):\n{skills_lines}\n"
 
     return (
         f"[AUTOMATED YOUTRACK NOTIFICATION]\n\n"
@@ -756,7 +756,7 @@ def format_assignment_prompt(
         f"Author:    {assigned_by_name} (@{assigned_by_login})\n\n"
         f"> A new issue has been assigned to you. Please review and act accordingly.\n\n"
         f"{skills_section}"
-        f"---\n\n"
+        f"\n---\n\n"
         f"System Reminder:\n"
         f"This is an automated notification.\n"
         f"The user is not actively monitoring this conversation.\n"
