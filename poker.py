@@ -67,7 +67,7 @@ def init_db() -> None:
 
 
 def get_or_create_session(project_id: str, ticket_id: str, state: str, acp_session_id: str) -> str:
-    """Look up an existing ACP session by (project_id, ticket_id, ticket_state), or create it.
+    """Persist (or update) a session's last-active timestamp and return its ID.
 
     Uses INSERT OR REPLACE to safely handle concurrent callers.
     Returns the acp_session_id.
@@ -88,6 +88,20 @@ def get_or_create_session(project_id: str, ticket_id: str, state: str, acp_sessi
         finally:
             conn.close()
     return row[0] if row else acp_session_id
+
+
+def get_existing_session(project_id: str, ticket_id: str, state: str) -> str | None:
+    """Return the persisted *acp_session_id* for the tuple, or *None*."""
+    with _db_lock:
+        conn = _ensure_db()
+        try:
+            row = conn.execute(
+                "SELECT acp_session_id FROM sessions WHERE project_id = ? AND ticket_id = ? AND ticket_state = ?",
+                (project_id, ticket_id, state),
+            ).fetchone()
+            return row[0] if row else None
+        finally:
+            conn.close()
 
 
 def update_session_active(project_id: str, ticket_id: str, state: str, acp_session_id: str) -> None:
@@ -555,17 +569,15 @@ class SessionManager:
     ) -> str:
         """Return an existing *acp_session_id* or create a new one for the tuple."""
         async with self._session_lock:
-            existing = get_or_create_session(
-                project_id, ticket_id, state,
-                client.acp_session_id or "",
-            )
+            # Check in-memory first (fast path during active runs).
+            existing = get_existing_session(project_id, ticket_id, state)
             if existing and existing in self.active_sessions:
                 return existing
-            elif existing:
+            if existing:
                 # DB has a session but agent is idle — reuse it.
                 return existing
 
-            # No existing session — create a new one.
+            # No existing session — create a new one and persist it.
             acp_id = await client.create_session(project_id=project_id)
             get_or_create_session(
                 project_id, ticket_id, state, acp_id,
