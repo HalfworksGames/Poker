@@ -517,6 +517,11 @@ class SessionManager:
             )
             if existing and existing in self.active_sessions:
                 return existing
+            elif existing:
+                # DB has a session but no active client — clean up orphan
+                orphaned_client = self.active_sessions.pop(existing, None)
+                if orphaned_client:
+                    asyncio.create_task(orphaned_client.close())
 
             # No active session — create a new one.
             acp_id = await client.create_session()
@@ -709,7 +714,7 @@ def format_mention_prompt(
     skills_section = ""
     if skills:
         skills_lines = "\n".join(f"- {s}" for s in skills)
-        skills_section = f"Suggested Skills (if available):\n{skills_lines}\n"
+        skills_section = f"Suggested Skills (if available):\n{skills_lines}"
 
     return (
         f"[AUTOMATED YOUTRACK NOTIFICATION]\n\n"
@@ -744,7 +749,7 @@ def format_assignment_prompt(
     skills_section = ""
     if skills:
         skills_lines = "\n".join(f"- {s}" for s in skills)
-        skills_section = f"Suggested Skills (if available):\n{skills_lines}\n"
+        skills_section = f"Suggested Skills (if available):\n{skills_lines}"
 
     return (
         f"[AUTOMATED YOUTRACK NOTIFICATION]\n\n"
