@@ -505,7 +505,7 @@ class ACPClient:
             raise RuntimeError("No ACP session — call create_session() first")
         await self._request(
             self._PROMPT,
-            {"sessionId": self._acp_session_id, "prompt": prompt},
+            {"sessionId": self._acp_session_id, "prompt": [{"type": "text", "text": prompt}]},
         )
 
     async def inject_message(self, message: str) -> None:
