@@ -69,7 +69,7 @@ def init_db() -> None:
 def get_or_create_session(project_id: str, ticket_id: str, state: str, acp_session_id: str) -> str:
     """Look up an existing ACP session by (project_id, ticket_id, ticket_state), or create it.
 
-    Uses INSERT OR IGNORE then SELECT to safely handle concurrent callers.
+    Uses INSERT OR REPLACE to safely handle concurrent callers.
     Returns the acp_session_id.
     """
     ts = _now_iso()
@@ -253,11 +253,25 @@ async def drain_queue(project_id: str) -> None:
                     conn.close()
 
             while True:
-                event = dequeue_next_event(project_id)
-                if event is None:
+                row = None
+                with _db_lock:
+                    conn = _ensure_db()
+                    try:
+                        row = conn.execute(
+                            "SELECT id, project_id, ticket_id, ticket_state, prompt FROM queue WHERE project_id = ? AND status = 'pending' ORDER BY id ASC LIMIT 1",
+                            (project_id,),
+                        ).fetchone()
+                        if row:
+                            conn.execute(
+                                "UPDATE queue SET status = 'running' WHERE id = ?",
+                                (row[0],),
+                            )
+                            conn.commit()
+                    finally:
+                        conn.close()
+                if row is None:
                     break
-
-                queue_id, evt_project_id, ticket_id, ticket_state, prompt = event
+                queue_id, evt_project_id, ticket_id, ticket_state, prompt = row
                 print(f"[QUEUE] Processing queue item {queue_id} for {ticket_id}")
 
                 try:
@@ -265,7 +279,6 @@ async def drain_queue(project_id: str) -> None:
                         ticket_id,
                         prompt,
                         project_id,
-                        ticket_id,
                         ticket_state,
                     )
                     update_queue_status(queue_id, "completed")
@@ -785,7 +798,6 @@ async def run_agent(
     ticket_id: str,
     prompt: str,
     project_id: str,
-    issue_id: str,
     state: str,
 ) -> None:
     """Send *prompt* to the ACP client for the given (project, ticket, state) tuple.
@@ -810,10 +822,9 @@ async def run_agent(
     try:
         await client.send_prompt(prompt)
     finally:
+        update_session_active(project_id, ticket_id, state, acp_session_id)
         acp_session_manager.unregister_active(acp_session_id)
-
-    update_session_active(project_id, ticket_id, state, acp_session_id)
-    print(f"[ACP] Agent finished for {issue_id} (session {acp_session_id})")
+    print(f"[ACP] Agent finished for {ticket_id} (session {acp_session_id})")
 
 
 # ---------------------------------------------------------------------------
@@ -983,15 +994,19 @@ async def handle_youtrack_webhook(request: Request):
         and acp_session_manager.is_session_active(project_id, issue_id, state)
     ):
         try:
-            # Look up the existing session ID directly (don't use get_or_create_acp_session
-            # which could create a new session between the active check and here).
-            session_id = _lookup_session_id(project_id, issue_id, state)
-            if session_id:
-                active_client = acp_session_manager.get_active_client(session_id)
-                if active_client:
-                    await active_client.inject_message(prompt)
-                    print(f"[ACP] Injected steering message for {issue_id} (project={project_id})")
-                    return JSONResponse(
+            # Prefer the active client from the current ACP session (avoids a
+            # stale-ID race window after session replacement).
+            client_id = acp_client.acp_session_id
+            active_client = acp_session_manager.get_active_client(client_id)
+            if not active_client:
+                # Fallback: look up the session ID from the DB.
+                session_id = _lookup_session_id(project_id, issue_id, state)
+                if session_id:
+                    active_client = acp_session_manager.get_active_client(session_id)
+            if active_client:
+                await active_client.inject_message(prompt)
+                print(f"[ACP] Injected steering message for {issue_id} (project={project_id})")
+                return JSONResponse(
                         content={
                             "status": "injected",
                             "event": event,
