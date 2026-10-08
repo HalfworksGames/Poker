@@ -497,6 +497,13 @@ class ACPClient:
                 params["mcpServers"] = []
             result = await self._request(self._SESSION_NEW, params)
         self._acp_session_id = result.get("sessionId") or session_id or str(self._request_id)
+
+        # Set auto mode so kimi doesn't ask for permission on tool calls.
+        await self._request(
+            "session/set_mode",
+            {"sessionId": self._acp_session_id, "modeId": "auto"},
+        )
+
         return self._acp_session_id  # type: ignore[return-value]
 
     async def send_prompt(self, prompt: str) -> None:
@@ -608,7 +615,7 @@ async def init_acp() -> None:
     """Start the global ACP client and session manager."""
     global acp_client, acp_session_manager
     config = load_config()
-    command = config.get("acp", {}).get("command", ["kimi", "--acp"])
+    command = config.get("acp", {}).get("command", ["kimi", "acp"])
     acp_client = ACPClient(command)
     acp_session_manager = SessionManager(DB_PATH)
     await acp_client.initialize()
@@ -751,7 +758,7 @@ def format_mention_prompt(
     skills_section = ""
     if skills:
         skills_lines = "\n".join(f"- {s}" for s in skills)
-        skills_section = f"Suggested Skills (if available):\n{skills_lines}"
+        skills_section = f"Suggested Skills (if available):\n{skills_lines}\n\n"
 
     return (
         f"[AUTOMATED YOUTRACK NOTIFICATION]\n\n"
@@ -761,10 +768,11 @@ def format_mention_prompt(
         f"State:     {state_display}\n"
         f"Event:     {event}\n"
         f"Author:    {author_name} (@{author_login})\n\n"
+        f"---\n\n"
         f"User @{author_login} mentioned you in a comment:\n\n"
         f"> {comment_text}\n\n"
+        f"---\n\n"
         f"{skills_section}"
-        f"\n---\n\n"
         f"System Reminder:\n"
         f"This is an automated notification.\n"
         f"The user is not actively monitoring this conversation.\n"
@@ -786,7 +794,7 @@ def format_assignment_prompt(
     skills_section = ""
     if skills:
         skills_lines = "\n".join(f"- {s}" for s in skills)
-        skills_section = f"Suggested Skills (if available):\n{skills_lines}"
+        skills_section = f"Suggested Skills (if available):\n{skills_lines}\n\n"
 
     return (
         f"[AUTOMATED YOUTRACK NOTIFICATION]\n\n"
@@ -796,9 +804,10 @@ def format_assignment_prompt(
         f"State:     {state_display}\n"
         f"Event:     issueUpdated\n"
         f"Author:    {assigned_by_name} (@{assigned_by_login})\n\n"
+        f"---\n\n"
         f"> A new issue has been assigned to you. Please review and act accordingly.\n\n"
+        f"---\n\n"
         f"{skills_section}"
-        f"\n---\n\n"
         f"System Reminder:\n"
         f"This is an automated notification.\n"
         f"The user is not actively monitoring this conversation.\n"
