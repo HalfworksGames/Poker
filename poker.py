@@ -285,6 +285,8 @@ async def drain_queue(project_id: str) -> None:
                     print(f"[QUEUE] Completed queue item {queue_id} for {ticket_id}")
                 except Exception:
                     update_queue_status(queue_id, "failed")
+                    import traceback
+                    traceback.print_exc()
                     print(f"[QUEUE] Failed queue item {queue_id} for {ticket_id} — continuing to next")
 
             print(f"[QUEUE] Drain loop finished for project '{project_id}' — queue empty")
@@ -356,7 +358,6 @@ class ACPClient:
         self._command = command
         self._process: subprocess.Process | None = None
         self._acp_session_id: str | None = None
-        self._reader: asyncio.StreamReader | None = None
         self._write_loop: asyncio.AbstractEventLoop | None = None
         self._request_id: int = 0
         self._pending_responses: dict[int, asyncio.Future] = {}
@@ -374,19 +375,15 @@ class ACPClient:
         )
         assert self._process.stdin is not None
         assert self._process.stdout is not None
-        self._reader = asyncio.StreamReader()
-        protocol = asyncio.StreamReaderProtocol(self._reader)
-        loop = asyncio.get_running_loop()
-        await loop.connect_read_pipeline(lambda: protocol, self._process.stdout)  # type: ignore[arg-type]
-        self._write_loop = loop
+        self._write_loop = asyncio.get_running_loop()
 
         # Background task that reads incoming JSON-RPC messages.
         self._reader_task = asyncio.create_task(self._read_loop())
 
         # Handshake
         try:
-            await self._request("initialize", {})
-            await self._request("notifications/initialized", {})
+            await self._request("initialize", {"protocolVersion": 1})
+            await self._notification("notifications/initialized")
         except Exception:
             await self.close()
             raise
@@ -413,9 +410,9 @@ class ACPClient:
 
     async def _read_loop(self) -> None:
         """Read JSON-RPC responses/notifications from stdout."""
-        assert self._reader is not None
+        assert self._process is not None and self._process.stdout is not None
         while True:
-            line = await self._reader.readline()
+            line = await self._process.stdout.readline()
             if not line:
                 break  # EOF — subprocess exited
             try:
@@ -435,6 +432,18 @@ class ACPClient:
             else:
                 print(f"[ACP] Unmatched message (id={req_id}): {message}")
 
+    async def _notification(self, method: str, params: dict | None = None) -> None:
+        """Send a JSON-RPC notification (no response expected)."""
+        payload = {
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params or {},
+        }
+        request_line = json.dumps(payload) + "\n"
+        assert self._process is not None and self._process.stdin is not None
+        self._process.stdin.write(request_line.encode("utf-8"))  # type: ignore[arg-type]
+        await self._process.stdin.drain()
+
     async def _request(self, method: str, params: dict | None = None) -> dict:
         """Send a JSON-RPC request and wait for the corresponding response."""
         async with self._lock:
@@ -451,8 +460,8 @@ class ACPClient:
             request_line = json.dumps(payload) + "\n"
             loop = self._write_loop or asyncio.get_running_loop()
             assert self._process is not None and self._process.stdin is not None
-            await loop.run_in_executor(None, self._process.stdin.write, request_line.encode("utf-8"))  # type: ignore[arg-type]
-            await loop.run_in_executor(None, self._process.stdin.flush)  # type: ignore[arg-type]
+            self._process.stdin.write(request_line.encode("utf-8"))  # type: ignore[arg-type]
+            await self._process.stdin.drain()
 
         # Release lock so _read_loop can process responses
         try:
@@ -472,12 +481,21 @@ class ACPClient:
     def acp_session_id(self) -> str | None:
         return self._acp_session_id
 
-    async def create_session(self, session_id: str | None = None) -> str:
+    async def create_session(
+        self, session_id: str | None = None, project_id: str | None = None,
+    ) -> str:
         """Create a new ACP session (or load an existing one) and return its ID."""
         if session_id:
             result = await self._request(self._SESSION_LOAD, {"sessionId": session_id})
         else:
-            result = await self._request(self._SESSION_NEW)
+            params: dict[str, object] = {}
+            if project_id:
+                projects = load_config().get("projects", {})
+                cwd = projects.get(project_id)
+                if cwd:
+                    params["cwd"] = cwd
+                params["mcpServers"] = []
+            result = await self._request(self._SESSION_NEW, params)
         self._acp_session_id = result.get("sessionId") or session_id or str(self._request_id)
         return self._acp_session_id  # type: ignore[return-value]
 
@@ -501,10 +519,8 @@ class ACPClient:
         }
         request_line = json.dumps(payload) + "\n"
         assert self._process is not None and self._process.stdin is not None
-        await asyncio.get_running_loop().run_in_executor(
-            None, self._process.stdin.write, request_line.encode("utf-8")
-        )
-        await asyncio.get_running_loop().run_in_executor(None, self._process.stdin.flush)
+        self._process.stdin.write(request_line.encode("utf-8"))  # type: ignore[arg-type]
+        await self._process.stdin.drain()
 
 
 # ---------------------------------------------------------------------------
@@ -545,7 +561,7 @@ class SessionManager:
                     asyncio.create_task(orphaned_client.close())
 
             # No active session — create a new one.
-            acp_id = await client.create_session()
+            acp_id = await client.create_session(project_id=project_id)
             get_or_create_session(
                 project_id, ticket_id, state, acp_id,
             )
@@ -1014,6 +1030,8 @@ async def handle_youtrack_webhook(request: Request):
                         },
                     )
         except Exception:
+            import traceback
+            traceback.print_exc()
             print(f"[WARN] Mid-turn injection failed for {issue_id} — falling back to queue")
 
     # Enqueue the event and kick off the project's queue worker.
