@@ -41,7 +41,7 @@ def _ensure_db() -> sqlite3.Connection:
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS queue (
-            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            id           INTEGER PRIMARY KEY,
             project_id   TEXT,
             ticket_id    TEXT,
             ticket_state TEXT,
@@ -562,12 +562,10 @@ class SessionManager:
             if existing and existing in self.active_sessions:
                 return existing
             elif existing:
-                # DB has a session but no active client — clean up orphan
-                orphaned_client = self.active_sessions.pop(existing, None)
-                if orphaned_client:
-                    asyncio.create_task(orphaned_client.close())
+                # DB has a session but agent is idle — reuse it.
+                return existing
 
-            # No active session — create a new one.
+            # No existing session — create a new one.
             acp_id = await client.create_session(project_id=project_id)
             get_or_create_session(
                 project_id, ticket_id, state, acp_id,
