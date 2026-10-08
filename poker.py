@@ -81,10 +81,15 @@ def get_or_create_session(project_id: str, ticket_id: str, state: str, acp_sessi
                 "INSERT OR REPLACE INTO sessions (project_id, ticket_id, ticket_state, acp_session_id, created_at, last_active_at) VALUES (?, ?, ?, ?, ?, ?)",
                 (project_id, ticket_id, state, acp_session_id, ts, ts),
             )
+            conn.commit()
             row = conn.execute(
                 "SELECT acp_session_id FROM sessions WHERE project_id = ? AND ticket_id = ? AND ticket_state = ?",
                 (project_id, ticket_id, state),
             ).fetchone()
+        except Exception:
+            import traceback
+            print(f"[ERROR] Failed to persist session for {ticket_id} ({project_id}/{state}):")
+            traceback.print_exc()
         finally:
             conn.close()
     return row[0] if row else acp_session_id
@@ -100,6 +105,11 @@ def get_existing_session(project_id: str, ticket_id: str, state: str) -> str | N
                 (project_id, ticket_id, state),
             ).fetchone()
             return row[0] if row else None
+        except Exception:
+            import traceback
+            print(f"[ERROR] Failed to look up existing session for {ticket_id} ({project_id}/{state}):")
+            traceback.print_exc()
+            return None
         finally:
             conn.close()
 
@@ -115,6 +125,10 @@ def update_session_active(project_id: str, ticket_id: str, state: str, acp_sessi
                 (ts, project_id, ticket_id, state),
             )
             conn.commit()
+        except Exception:
+            import traceback
+            print(f"[ERROR] Failed to update session active for {ticket_id} ({project_id}/{state}):")
+            traceback.print_exc()
         finally:
             conn.close()
 
@@ -131,6 +145,11 @@ def enqueue_event(project_id: str, ticket_id: str, ticket_state: str, prompt: st
             )
             conn.commit()
             return cursor.lastrowid
+        except Exception:
+            import traceback
+            print(f"[ERROR] Failed to enqueue event for {ticket_id} ({project_id}/{ticket_state}):")
+            traceback.print_exc()
+            return -1
         finally:
             conn.close()
 
@@ -168,6 +187,10 @@ def update_queue_status(queue_id: int, status: Literal["pending", "running", "co
         try:
             conn.execute("UPDATE queue SET status = ? WHERE id = ?", (status, queue_id))
             conn.commit()
+        except Exception:
+            import traceback
+            print(f"[ERROR] Failed to update queue status for item {queue_id} to '{status}':")
+            traceback.print_exc()
         finally:
             conn.close()
 
@@ -513,10 +536,16 @@ class ACPClient:
         self._acp_session_id = result.get("sessionId") or session_id or str(self._request_id)
 
         # Set auto mode so kimi doesn't ask for permission on tool calls.
-        await self._request(
-            "session/set_mode",
-            {"sessionId": self._acp_session_id, "modeId": "auto"},
-        )
+        # Non-fatal — session still works without it.
+        try:
+            await self._request(
+                "session/set_mode",
+                {"sessionId": self._acp_session_id, "modeId": "auto"},
+            )
+        except Exception:
+            print("[WARN] session/set_mode failed — permission prompts may occur")
+            import traceback
+            traceback.print_exc()
 
         return self._acp_session_id  # type: ignore[return-value]
 
@@ -579,9 +608,14 @@ class SessionManager:
 
             # No existing session — create a new one and persist it.
             acp_id = await client.create_session(project_id=project_id)
-            get_or_create_session(
-                project_id, ticket_id, state, acp_id,
-            )
+            try:
+                get_or_create_session(
+                    project_id, ticket_id, state, acp_id,
+                )
+            except Exception:
+                import traceback
+                print(f"[ERROR] Failed to persist session {acp_id} for {ticket_id} ({project_id}/{state}):")
+                traceback.print_exc()
             return acp_id
 
     def get_active_client(self, acp_session_id: str) -> ACPClient | None:
