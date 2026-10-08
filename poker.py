@@ -241,15 +241,16 @@ async def drain_queue(project_id: str) -> None:
     try:
         async with lock:
             # Reset any 'running' items (from crash) to 'pending' before draining.
-            conn = _ensure_db()
-            try:
-                conn.execute(
-                    "UPDATE queue SET status = 'pending' WHERE status = 'running' AND project_id = ?",
-                    (project_id,),
-                )
-                conn.commit()
-            finally:
-                conn.close()
+            with _db_lock:
+                conn = _ensure_db()
+                try:
+                    conn.execute(
+                        "UPDATE queue SET status = 'pending' WHERE status = 'running' AND project_id = ?",
+                        (project_id,),
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
 
             while True:
                 event = dequeue_next_event(project_id)
@@ -532,7 +533,7 @@ class SessionManager:
 
             # No active session — create a new one.
             acp_id = await client.create_session()
-            update_session_active(
+            get_or_create_session(
                 project_id, ticket_id, state, acp_id,
             )
             return acp_id
