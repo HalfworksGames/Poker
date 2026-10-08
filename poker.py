@@ -480,10 +480,17 @@ class ACPClient:
         """Inject a steering message into the active session without aborting the turn."""
         if not self._acp_session_id:
             raise RuntimeError("No ACP session — cannot inject message")
-        await self._request(
-            self._MESSAGE,
-            {"sessionId": self._acp_session_id, "message": message},
+        payload = {
+            "jsonrpc": "2.0",
+            "method": self._MESSAGE,
+            "params": {"sessionId": self._acp_session_id, "message": message},
+        }
+        request_line = json.dumps(payload) + "\n"
+        assert self._process is not None and self._process.stdin is not None
+        await asyncio.get_running_loop().run_in_executor(
+            None, self._process.stdin.write, request_line.encode("utf-8")
         )
+        await asyncio.get_running_loop().run_in_executor(None, self._process.stdin.flush)
 
 
 # ---------------------------------------------------------------------------
