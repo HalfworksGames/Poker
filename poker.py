@@ -522,17 +522,19 @@ class ACPClient:
         self, session_id: str | None = None, project_id: str | None = None,
     ) -> str:
         """Create a new ACP session (or load an existing one) and return its ID."""
+        # Build cwd/mcpServers from project config (needed for both new and load).
+        load_params: dict[str, object] = {}
+        if project_id:
+            projects = load_config().get("projects", {})
+            cwd = projects.get(project_id)
+            if cwd:
+                load_params["cwd"] = cwd
+                load_params["mcpServers"] = []
+
         if session_id:
-            result = await self._request(self._SESSION_LOAD, {"sessionId": session_id})
+            result = await self._request(self._SESSION_LOAD, {"sessionId": session_id, **load_params})
         else:
-            params: dict[str, object] = {}
-            if project_id:
-                projects = load_config().get("projects", {})
-                cwd = projects.get(project_id)
-                if cwd:
-                    params["cwd"] = cwd
-                params["mcpServers"] = []
-            result = await self._request(self._SESSION_NEW, params)
+            result = await self._request(self._SESSION_NEW, load_params)
         self._acp_session_id = result.get("sessionId") or session_id or str(self._request_id)
 
         # Set auto mode so kimi doesn't ask for permission on tool calls.
@@ -604,7 +606,7 @@ class SessionManager:
                 return existing
             if existing:
                 # DB has a session but agent is idle — load it into the client.
-                acp_id = await client.create_session(session_id=existing)
+                acp_id = await client.create_session(session_id=existing, project_id=project_id)
                 return acp_id
 
             # No existing session — create a new one and persist it.
