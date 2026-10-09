@@ -603,8 +603,9 @@ class SessionManager:
             if existing and existing in self.active_sessions:
                 return existing
             if existing:
-                # DB has a session but agent is idle — reuse it.
-                return existing
+                # DB has a session but agent is idle — load it into the client.
+                acp_id = await client.create_session(session_id=existing)
+                return acp_id
 
             # No existing session — create a new one and persist it.
             acp_id = await client.create_session(project_id=project_id)
