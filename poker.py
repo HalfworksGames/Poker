@@ -379,8 +379,7 @@ class ACPClient:
 
     The client manages a single subprocess whose stdio carries a JSON-RPC 2.0
     protocol.  It provides methods to initialise the connection, create / load
-    sessions, send prompts (blocking until the agent finishes), and inject
-    mid-turn steering messages.
+    sessions, and send prompts (blocking until the agent finishes).
     """
 
     # JSON-RPC method names used by the ACP protocol.
@@ -388,7 +387,6 @@ class ACPClient:
     _SESSION_NEW   = "session/new"
     _SESSION_LOAD  = "session/load"
     _PROMPT        = "session/prompt"
-    _MESSAGE       = "session/message"
 
     def __init__(self, command: list[str]) -> None:
         """Create the client. *command* is the subprocess command to launch Kimi in ACP mode."""
@@ -465,9 +463,11 @@ class ACPClient:
                     else:
                         future.set_result(message.get("result", {}))
             elif not req_id:
-                print(f"[ACP] Unmatched notification: {message}")
+                #print(f"[ACP] Unmatched notification: {message}")
+                continue
             else:
-                print(f"[ACP] Unmatched message (id={req_id}): {message}")
+                #print(f"[ACP] Unmatched message (id={req_id}): {message}")
+                continue
 
     async def _notification(self, method: str, params: dict | None = None) -> None:
         """Send a JSON-RPC notification (no response expected)."""
@@ -560,19 +560,6 @@ class ACPClient:
             {"sessionId": self._acp_session_id, "prompt": [{"type": "text", "text": prompt}]},
         )
 
-    async def inject_message(self, message: str) -> None:
-        """Inject a steering message into the active session without aborting the turn."""
-        if not self._acp_session_id:
-            raise RuntimeError("No ACP session — cannot inject message")
-        payload = {
-            "jsonrpc": "2.0",
-            "method": self._MESSAGE,
-            "params": {"sessionId": self._acp_session_id, "message": message},
-        }
-        request_line = json.dumps(payload) + "\n"
-        assert self._process is not None and self._process.stdin is not None
-        self._process.stdin.write(request_line.encode("utf-8"))  # type: ignore[arg-type]
-        await self._process.stdin.drain()
 
 
 # ---------------------------------------------------------------------------
@@ -1057,38 +1044,6 @@ async def handle_youtrack_webhook(request: Request):
             assigned_by_login=assigned_by_login,
             skills=skills,
         )
-
-    # Mid-turn steering: if an ACP session is active for this ticket, inject
-    # the message directly instead of queuing it.
-    if (
-        acp_client
-        and acp_session_manager
-        and acp_session_manager.is_session_active(project_id, issue_id, state)
-    ):
-        try:
-            # Prefer the active client from the current ACP session (avoids a
-            # stale-ID race window after session replacement).
-            client_id = acp_client.acp_session_id
-            active_client = acp_session_manager.get_active_client(client_id)
-            if not active_client:
-                # Fallback: look up the session ID from the DB.
-                session_id = _lookup_session_id(project_id, issue_id, state)
-                if session_id:
-                    active_client = acp_session_manager.get_active_client(session_id)
-            if active_client:
-                await active_client.inject_message(prompt)
-                print(f"[ACP] Injected steering message for {issue_id} (project={project_id})")
-                return JSONResponse(
-                        content={
-                            "status": "injected",
-                            "event": event,
-                            "issue": issue_id,
-                        },
-                    )
-        except Exception:
-            import traceback
-            traceback.print_exc()
-            print(f"[WARN] Mid-turn injection failed for {issue_id} — falling back to queue")
 
     # Enqueue the event and kick off the project's queue worker.
     # The webhook returns immediately; actual agent execution happens in drain_queue.
