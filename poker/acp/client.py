@@ -1,0 +1,192 @@
+import asyncio
+import json
+import subprocess
+
+from ..config import load_config
+
+
+class ACPClient:
+    """Lightweight async ACP client communicating with Kimi via subprocess stdio JSON-RPC.
+
+    The client manages a single subprocess whose stdio carries a JSON-RPC 2.0
+    protocol.  It provides methods to initialise the connection, create / load
+    sessions, and send prompts (blocking until the agent finishes).
+    """
+
+    # JSON-RPC method names used by the ACP protocol.
+    _INIT          = "initialize"
+    _SESSION_NEW   = "session/new"
+    _SESSION_LOAD  = "session/load"
+    _PROMPT        = "session/prompt"
+
+    def __init__(self, command: list[str]) -> None:
+        """Create the client. *command* is the subprocess command to launch Kimi in ACP mode."""
+        self._command = command
+        self._process: subprocess.Process | None = None
+        self._acp_session_id: str | None = None
+        self._write_loop: asyncio.AbstractEventLoop | None = None
+        self._request_id: int = 0
+        self._pending_responses: dict[int, asyncio.Future] = {}
+        self._lock = asyncio.Lock()
+        self._reader_task: asyncio.Task[None] | None = None
+
+    # -- lifecycle ----------------------------------------------------------
+
+    async def initialize(self) -> None:
+        """Start the subprocess and perform the JSON-RPC initialisation handshake."""
+        self._process = await asyncio.create_subprocess_exec(
+            *self._command,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+        )
+        assert self._process.stdin is not None
+        assert self._process.stdout is not None
+        self._write_loop = asyncio.get_running_loop()
+
+        # Background task that reads incoming JSON-RPC messages.
+        self._reader_task = asyncio.create_task(self._read_loop())
+
+        # Handshake
+        try:
+            await self._request("initialize", {"protocolVersion": 1})
+            await self._notification("notifications/initialized")
+        except Exception:
+            await self.close()
+            raise
+
+    async def close(self) -> None:
+        """Terminate the subprocess and clean up resources."""
+        if self._reader_task:
+            self._reader_task.cancel()
+            try:
+                await self._reader_task
+            except asyncio.CancelledError:
+                pass
+            self._reader_task = None
+
+        if self._process and self._process.returncode is None:
+            self._process.terminate()
+            try:
+                await asyncio.wait_for(self._process.wait(), timeout=5.0)
+            except asyncio.TimeoutError:
+                self._process.kill()
+                await self._process.wait()
+
+    # -- internal helpers ---------------------------------------------------
+
+    async def _read_loop(self) -> None:
+        """Read JSON-RPC responses/notifications from stdout."""
+        assert self._process is not None and self._process.stdout is not None
+        while True:
+            line = await self._process.stdout.readline()
+            if not line:
+                break  # EOF — subprocess exited
+            try:
+                message = json.loads(line.decode("utf-8"))
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                continue
+            req_id = message.get("id")
+            if req_id and req_id in self._pending_responses:
+                future = self._pending_responses[req_id]
+                if not future.done():
+                    if "error" in message:
+                        future.set_exception(Exception(message["error"]))
+                    else:
+                        future.set_result(message.get("result", {}))
+            elif not req_id:
+                #print(f"[ACP] Unmatched notification: {message}")
+                continue
+            else:
+                #print(f"[ACP] Unmatched message (id={req_id}): {message}")
+                continue
+
+    async def _notification(self, method: str, params: dict | None = None) -> None:
+        """Send a JSON-RPC notification (no response expected)."""
+        payload = {
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params or {},
+        }
+        request_line = json.dumps(payload) + "\n"
+        assert self._process is not None and self._process.stdin is not None
+        self._process.stdin.write(request_line.encode("utf-8"))  # type: ignore[arg-type]
+        await self._process.stdin.drain()
+
+    async def _request(self, method: str, params: dict | None = None) -> dict:
+        """Send a JSON-RPC request and wait for the corresponding response."""
+        async with self._lock:
+            self._request_id += 1
+            req_id = self._request_id
+            future: asyncio.Future[dict] = asyncio.get_event_loop().create_future()
+            self._pending_responses[req_id] = future
+            payload = {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": method,
+                "params": params or {},
+            }
+            request_line = json.dumps(payload) + "\n"
+            loop = self._write_loop or asyncio.get_running_loop()
+            assert self._process is not None and self._process.stdin is not None
+            self._process.stdin.write(request_line.encode("utf-8"))  # type: ignore[arg-type]
+            await self._process.stdin.drain()
+
+        # Release lock so _read_loop can process responses
+        try:
+            response = await asyncio.wait_for(future, timeout=300.0)
+        except asyncio.TimeoutError:
+            self._pending_responses.pop(req_id, None)
+            raise RuntimeError(f"ACP request '{method}' (id={req_id}) timed out")
+
+        self._pending_responses.pop(req_id, None)
+        if "error" in response:
+            raise RuntimeError(f"ACP error {req_id}: {response['error']}")
+        return response
+
+    # -- public API ---------------------------------------------------------
+
+    @property
+    def acp_session_id(self) -> str | None:
+        return self._acp_session_id
+
+    async def create_session(
+        self, session_id: str | None = None, project_id: str | None = None,
+    ) -> str:
+        """Create a new ACP session (or load an existing one) and return its ID."""
+        # Build cwd/mcpServers from project config (needed for both new and load).
+        load_params: dict[str, object] = {}
+        if project_id:
+            projects = load_config().get("projects", {})
+            cwd = projects.get(project_id)
+            if cwd:
+                load_params["cwd"] = cwd
+                load_params["mcpServers"] = []
+
+        if session_id:
+            result = await self._request(self._SESSION_LOAD, {"sessionId": session_id, **load_params})
+        else:
+            result = await self._request(self._SESSION_NEW, load_params)
+        self._acp_session_id = result.get("sessionId") or session_id or str(self._request_id)
+
+        # Set auto mode so kimi doesn't ask for permission on tool calls.
+        # Non-fatal — session still works without it.
+        try:
+            await self._request(
+                "session/set_mode",
+                {"sessionId": self._acp_session_id, "modeId": "auto"},
+            )
+        except Exception:
+            print("[WARN] session/set_mode failed — permission prompts may occur")
+            import traceback
+            traceback.print_exc()
+
+        return self._acp_session_id  # type: ignore[return-value]
+
+    async def send_prompt(self, prompt: str) -> None:
+        """Send a prompt to the current session and wait for the agent to finish."""
+        if not self._acp_session_id:
+            raise RuntimeError("No ACP session — call create_session() first")
+        await self._request(
+            self._PROMPT,
+            {"sessionId": self._acp_session_id, "prompt": [{"type": "text", "text": prompt}]},
+        )

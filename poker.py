@@ -1,10 +1,7 @@
 import asyncio
-import json
 import os
-from pathlib import Path
 from datetime import datetime, timezone
 from typing import Literal
-import subprocess
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 
@@ -23,6 +20,7 @@ from poker.config import load_config, load_project_poker_config, CONFIG_PATH
 from poker.youtrack import fetch_issue_state, fetch_issue_assignee
 from poker.prompts import format_mention_prompt, format_assignment_prompt
 from poker.roles import resolve_role_for_state
+from poker.acp import session_manager, init_acp
 
 # ---------------------------------------------------------------------------
 # Project Lock Manager & Queue Worker
@@ -133,295 +131,6 @@ async def start_queue_worker(project_id: str) -> None:
         task = asyncio.create_task(drain_queue(project_id))
         _queue_workers[project_id] = task
         print(f"[QUEUE] Started queue worker task for project '{project_id}' (task={task.get_name()})")
-
-
-# ---------------------------------------------------------------------------
-# ACP Client Implementation (Kimi)
-# ---------------------------------------------------------------------------
-
-
-class ACPClient:
-    """Lightweight async ACP client communicating with Kimi via subprocess stdio JSON-RPC.
-
-    The client manages a single subprocess whose stdio carries a JSON-RPC 2.0
-    protocol.  It provides methods to initialise the connection, create / load
-    sessions, and send prompts (blocking until the agent finishes).
-    """
-
-    # JSON-RPC method names used by the ACP protocol.
-    _INIT          = "initialize"
-    _SESSION_NEW   = "session/new"
-    _SESSION_LOAD  = "session/load"
-    _PROMPT        = "session/prompt"
-
-    def __init__(self, command: list[str]) -> None:
-        """Create the client. *command* is the subprocess command to launch Kimi in ACP mode."""
-        self._command = command
-        self._process: subprocess.Process | None = None
-        self._acp_session_id: str | None = None
-        self._write_loop: asyncio.AbstractEventLoop | None = None
-        self._request_id: int = 0
-        self._pending_responses: dict[int, asyncio.Future] = {}
-        self._lock = asyncio.Lock()
-        self._reader_task: asyncio.Task[None] | None = None
-
-    # -- lifecycle ----------------------------------------------------------
-
-    async def initialize(self) -> None:
-        """Start the subprocess and perform the JSON-RPC initialisation handshake."""
-        self._process = await asyncio.create_subprocess_exec(
-            *self._command,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-        )
-        assert self._process.stdin is not None
-        assert self._process.stdout is not None
-        self._write_loop = asyncio.get_running_loop()
-
-        # Background task that reads incoming JSON-RPC messages.
-        self._reader_task = asyncio.create_task(self._read_loop())
-
-        # Handshake
-        try:
-            await self._request("initialize", {"protocolVersion": 1})
-            await self._notification("notifications/initialized")
-        except Exception:
-            await self.close()
-            raise
-
-    async def close(self) -> None:
-        """Terminate the subprocess and clean up resources."""
-        if self._reader_task:
-            self._reader_task.cancel()
-            try:
-                await self._reader_task
-            except asyncio.CancelledError:
-                pass
-            self._reader_task = None
-
-        if self._process and self._process.returncode is None:
-            self._process.terminate()
-            try:
-                await asyncio.wait_for(self._process.wait(), timeout=5.0)
-            except asyncio.TimeoutError:
-                self._process.kill()
-                await self._process.wait()
-
-    # -- internal helpers ---------------------------------------------------
-
-    async def _read_loop(self) -> None:
-        """Read JSON-RPC responses/notifications from stdout."""
-        assert self._process is not None and self._process.stdout is not None
-        while True:
-            line = await self._process.stdout.readline()
-            if not line:
-                break  # EOF — subprocess exited
-            try:
-                message = json.loads(line.decode("utf-8"))
-            except (json.JSONDecodeError, UnicodeDecodeError):
-                continue
-            req_id = message.get("id")
-            if req_id and req_id in self._pending_responses:
-                future = self._pending_responses[req_id]
-                if not future.done():
-                    if "error" in message:
-                        future.set_exception(Exception(message["error"]))
-                    else:
-                        future.set_result(message.get("result", {}))
-            elif not req_id:
-                #print(f"[ACP] Unmatched notification: {message}")
-                continue
-            else:
-                #print(f"[ACP] Unmatched message (id={req_id}): {message}")
-                continue
-
-    async def _notification(self, method: str, params: dict | None = None) -> None:
-        """Send a JSON-RPC notification (no response expected)."""
-        payload = {
-            "jsonrpc": "2.0",
-            "method": method,
-            "params": params or {},
-        }
-        request_line = json.dumps(payload) + "\n"
-        assert self._process is not None and self._process.stdin is not None
-        self._process.stdin.write(request_line.encode("utf-8"))  # type: ignore[arg-type]
-        await self._process.stdin.drain()
-
-    async def _request(self, method: str, params: dict | None = None) -> dict:
-        """Send a JSON-RPC request and wait for the corresponding response."""
-        async with self._lock:
-            self._request_id += 1
-            req_id = self._request_id
-            future: asyncio.Future[dict] = asyncio.get_event_loop().create_future()
-            self._pending_responses[req_id] = future
-            payload = {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "method": method,
-                "params": params or {},
-            }
-            request_line = json.dumps(payload) + "\n"
-            loop = self._write_loop or asyncio.get_running_loop()
-            assert self._process is not None and self._process.stdin is not None
-            self._process.stdin.write(request_line.encode("utf-8"))  # type: ignore[arg-type]
-            await self._process.stdin.drain()
-
-        # Release lock so _read_loop can process responses
-        try:
-            response = await asyncio.wait_for(future, timeout=300.0)
-        except asyncio.TimeoutError:
-            self._pending_responses.pop(req_id, None)
-            raise RuntimeError(f"ACP request '{method}' (id={req_id}) timed out")
-
-        self._pending_responses.pop(req_id, None)
-        if "error" in response:
-            raise RuntimeError(f"ACP error {req_id}: {response['error']}")
-        return response
-
-    # -- public API ---------------------------------------------------------
-
-    @property
-    def acp_session_id(self) -> str | None:
-        return self._acp_session_id
-
-    async def create_session(
-        self, session_id: str | None = None, project_id: str | None = None,
-    ) -> str:
-        """Create a new ACP session (or load an existing one) and return its ID."""
-        # Build cwd/mcpServers from project config (needed for both new and load).
-        load_params: dict[str, object] = {}
-        if project_id:
-            projects = load_config().get("projects", {})
-            cwd = projects.get(project_id)
-            if cwd:
-                load_params["cwd"] = cwd
-                load_params["mcpServers"] = []
-
-        if session_id:
-            result = await self._request(self._SESSION_LOAD, {"sessionId": session_id, **load_params})
-        else:
-            result = await self._request(self._SESSION_NEW, load_params)
-        self._acp_session_id = result.get("sessionId") or session_id or str(self._request_id)
-
-        # Set auto mode so kimi doesn't ask for permission on tool calls.
-        # Non-fatal — session still works without it.
-        try:
-            await self._request(
-                "session/set_mode",
-                {"sessionId": self._acp_session_id, "modeId": "auto"},
-            )
-        except Exception:
-            print("[WARN] session/set_mode failed — permission prompts may occur")
-            import traceback
-            traceback.print_exc()
-
-        return self._acp_session_id  # type: ignore[return-value]
-
-    async def send_prompt(self, prompt: str) -> None:
-        """Send a prompt to the current session and wait for the agent to finish."""
-        if not self._acp_session_id:
-            raise RuntimeError("No ACP session — call create_session() first")
-        await self._request(
-            self._PROMPT,
-            {"sessionId": self._acp_session_id, "prompt": [{"type": "text", "text": prompt}]},
-        )
-
-
-
-# ---------------------------------------------------------------------------
-# Session Manager
-# ---------------------------------------------------------------------------
-
-
-class SessionManager:
-    """Manages ACP sessions mapped to ``(project_id, ticket_id, ticket_state)`` tuples.
-
-    The database holds the durable *session_id → acp_session_id* mapping.
-    *active_sessions* tracks which sessions currently have an alive ACP client
-    so that the webhook handler can distinguish "agent working" from "agent idle".
-    """
-
-    def __init__(self, db_path: Path) -> None:
-        self.db_path = db_path
-        self.active_sessions: dict[str, ACPClient] = {}
-        self._session_lock = asyncio.Lock()
-
-    # -- public API ---------------------------------------------------------
-
-    async def get_or_create_acp_session(
-        self, project_id: str, ticket_id: str, state: str, client: ACPClient,
-    ) -> str:
-        """Return an existing *acp_session_id* or create a new one for the tuple."""
-        async with self._session_lock:
-            # Check in-memory first (fast path during active runs).
-            existing = get_existing_session(project_id, ticket_id, state)
-            if existing and existing in self.active_sessions:
-                return existing
-            if existing:
-                # DB has a session but agent is idle — load it into the client.
-                acp_id = await client.create_session(session_id=existing, project_id=project_id)
-                return acp_id
-
-            # No existing session — create a new one and persist it.
-            acp_id = await client.create_session(project_id=project_id)
-            try:
-                get_or_create_session(
-                    project_id, ticket_id, state, acp_id,
-                )
-            except Exception:
-                import traceback
-                print(f"[ERROR] Failed to persist session {acp_id} for {ticket_id} ({project_id}/{state}):")
-                traceback.print_exc()
-            return acp_id
-
-    def get_active_client(self, acp_session_id: str) -> ACPClient | None:
-        """Return the active ACP client for a session, or *None*."""
-        return self.active_sessions.get(acp_session_id)
-
-    def register_active(self, acp_session_id: str, client: ACPClient) -> None:
-        """Mark a session as actively running an agent turn."""
-        self.active_sessions[acp_session_id] = client
-
-    def unregister_active(self, acp_session_id: str) -> None:
-        """Mark a session as no longer running an agent turn."""
-        self.active_sessions.pop(acp_session_id, None)
-
-    def is_session_active(self, project_id: str, ticket_id: str, state: str) -> bool:
-        """Check whether a ticket has an active ACP session right now."""
-        row = None
-        with _db_lock:
-            conn = _ensure_db()
-            try:
-                row = conn.execute(
-                    "SELECT acp_session_id FROM sessions WHERE project_id = ? AND ticket_id = ? AND ticket_state = ?",
-                    (project_id, ticket_id, state),
-                ).fetchone()
-            finally:
-                conn.close()
-        if not row:
-            return False
-        return row[0] in self.active_sessions if row[0] else False
-
-
-# ---------------------------------------------------------------------------
-# Global ACP client instances
-# ---------------------------------------------------------------------------
-
-acp_client: ACPClient | None = None
-acp_session_manager: SessionManager | None = None
-
-
-async def init_acp() -> None:
-    """Start the global ACP client and session manager."""
-    global acp_client, acp_session_manager
-    config = load_config()
-    command = config.get("acp", {}).get("command", ["kimi", "acp"])
-    acp_client = ACPClient(command)
-    acp_session_manager = SessionManager(DB_PATH)
-    await acp_client.initialize()
-    print("[ACP] Client initialised and handshake complete.")
-
-
 app = FastAPI()
 COMMENT_EVENTS = {"commentAdded", "commentUpdated"}
 
@@ -441,25 +150,25 @@ async def run_agent(
     Uses the global *acp_client* and *acp_session_manager* to create or reuse
     an ACP session, then sends the prompt and waits for the agent to finish.
     """
-    if not acp_client or not acp_session_manager:
+    if not session_manager.acp_client or not session_manager.acp_session_manager:
         raise RuntimeError("ACP client not initialised — call init_acp() first")
 
     # Get or create an ACP session for this (project, ticket, state) tuple.
-    acp_session_id = await acp_session_manager.get_or_create_acp_session(
-        project_id, ticket_id, state, acp_client,
+    acp_session_id = await session_manager.acp_session_manager.get_or_create_acp_session(
+        project_id, ticket_id, state, session_manager.acp_client,
     )
-    client = acp_session_manager.get_active_client(acp_session_id) or acp_client
+    client = session_manager.acp_session_manager.get_active_client(acp_session_id) or session_manager.acp_client
 
     print(f"--- PROMPT (ACP session {acp_session_id}) ---\n{prompt}\n------------------------------------------------")
 
     # Register this session as active while the agent runs.
-    acp_session_manager.register_active(acp_session_id, client)
+    session_manager.acp_session_manager.register_active(acp_session_id, client)
 
     try:
         await client.send_prompt(prompt)
     finally:
         update_session_active(project_id, ticket_id, state, acp_session_id)
-        acp_session_manager.unregister_active(acp_session_id)
+        session_manager.acp_session_manager.unregister_active(acp_session_id)
     print(f"[ACP] Agent finished for {ticket_id} (session {acp_session_id})")
 
 
@@ -657,8 +366,8 @@ async def lifespan(_app: FastAPI):
     await recover_pending_queue()
     yield
     print("[SERVER] Shutting down — all queue workers will finish current events.")
-    if acp_client:
-        await acp_client.close()
+    if session_manager.acp_client:
+        await session_manager.acp_client.close()
 
 
 app.router.lifespan_context = lifespan
