@@ -53,9 +53,9 @@ def resolve_role_mention_in_text(poker_config: dict, text: str) -> tuple[str, li
     if not role_names:
         return None
 
-    # Build regex: @<rolename> preceded by whitespace/start and followed by whitespace/punctuation/end
+    # Match @rolename at word boundary; validate predecessor/successor in code.
     escaped = [re.escape(r) for r in role_names]
-    pattern = re.compile(r"(?<=\s|^)@(" + "|".join(escaped) + r")(?=\s|$|[^\w])", re.IGNORECASE)
+    pattern = re.compile(r"@(" + "|".join(escaped) + r")\b", re.IGNORECASE)
 
     match = pattern.search(text)
     if match:
