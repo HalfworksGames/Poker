@@ -6,12 +6,14 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 
 from .acp import init_acp, session_manager
+from .health import register_health_routes
 from .persistence import init_db, update_session_active
 from .queue import recover_pending_queue
 from .webhook import register_webhook_routes
 
 
 app = FastAPI()
+register_health_routes(app)
 
 
 async def run_agent(
