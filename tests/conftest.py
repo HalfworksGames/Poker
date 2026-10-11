@@ -82,41 +82,6 @@ def sample_db(db_path: Path) -> sqlite3.Connection:
     return sqlite3.connect(str(db_path))
 
 
-@pytest.fixture()
-def legacy_db(db_path: Path) -> sqlite3.Connection:
-    """Create a database with the *old* schema (no last_active_at) for backwards-compat tests."""
-    conn = sqlite3.connect(str(db_path))
-    conn.execute(
-        """
-        CREATE TABLE sessions (
-            project_id     TEXT,
-            ticket_id      TEXT,
-            ticket_state   TEXT,
-            acp_session_id TEXT PRIMARY KEY,
-            created_at     TIMESTAMP,
-            UNIQUE(project_id, ticket_id, ticket_state)
-        )
-        """
-    )
-    conn.execute(
-        """
-        CREATE TABLE queue (
-            id           INTEGER PRIMARY KEY,
-            project_id   TEXT,
-            ticket_id    TEXT,
-            ticket_state TEXT,
-            prompt       TEXT,
-            status       TEXT CHECK(status IN ('pending', 'running', 'completed', 'failed')),
-            enqueued_at  TIMESTAMP
-        )
-        """
-    )
-    conn.commit()
-    conn.close()
-    return sqlite3.connect(str(db_path))
-
-
-@pytest.fixture()
 def populated_db(db_path: Path) -> sqlite3.Connection:
     """Create a database with sample sessions and queue items."""
     import sys
