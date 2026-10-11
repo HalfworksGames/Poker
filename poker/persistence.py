@@ -204,15 +204,4 @@ def get_pending_count(project_id: str) -> int:
     return row[0] if row else 0
 
 
-def _lookup_session_id(project_id: str, ticket_id: str, state: str) -> str | None:
-    """Return the acp_session_id for a (project_id, ticket_id, state) tuple, or None."""
-    with _db_lock:
-        conn = _ensure_db()
-        try:
-            row = conn.execute(
-                "SELECT acp_session_id FROM sessions WHERE project_id = ? AND ticket_id = ? AND ticket_state = ?",
-                (project_id, ticket_id, state),
-            ).fetchone()
-            return row[0] if row else None
-        finally:
-            conn.close()
+

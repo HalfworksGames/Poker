@@ -7,8 +7,6 @@ from datetime import datetime, timezone
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 
-from poker.acp.session_manager import acp_client, acp_session_manager
-
 from .config import load_config, load_project_poker_config
 from .persistence import enqueue_event
 from .prompts import format_mention_prompt
