@@ -32,6 +32,7 @@ async def run_agent(
     acp_session_id = await session_manager.acp_session_manager.get_or_create_acp_session(
         project_id, ticket_id, state, session_manager.acp_client,
     )
+    original_session_id = acp_session_id
     client = session_manager.acp_session_manager.get_active_client(acp_session_id) or session_manager.acp_client
 
     print(f"--- PROMPT (ACP session {acp_session_id}) ---\n{prompt}\n------------------------------------------------")
@@ -43,7 +44,9 @@ async def run_agent(
         await client.send_prompt(prompt)
     finally:
         update_session_active(project_id, ticket_id, state, acp_session_id)
-        session_manager.acp_session_manager.unregister_active(acp_session_id)
+        # Only unregister if this session wasn't replaced by a newer one.
+        if acp_session_id == original_session_id:
+            session_manager.acp_session_manager.unregister_active(acp_session_id)
     print(f"[ACP] Agent finished for {ticket_id} (session {acp_session_id})")
 
 

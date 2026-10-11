@@ -21,10 +21,11 @@ def _ensure_db() -> sqlite3.Connection:
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS sessions (
+            id             INTEGER PRIMARY KEY,
             project_id     TEXT,
             ticket_id      TEXT,
             ticket_state   TEXT,
-            acp_session_id TEXT PRIMARY KEY,
+            acp_session_id TEXT,
             created_at     TIMESTAMP,
             last_active_at TIMESTAMP,
             UNIQUE(project_id, ticket_id, ticket_state)

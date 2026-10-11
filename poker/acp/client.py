@@ -182,6 +182,18 @@ class ACPClient:
 
         return self._acp_session_id  # type: ignore[return-value]
 
+    async def set_mode(self, mode_id: str) -> None:
+        """Set the permission mode for the current session.
+
+        Non-fatal — silently passes if the session is not yet initialised.
+        """
+        if not self._acp_session_id:
+            return
+        try:
+            await self._request("session/set_mode", {"sessionId": self._acp_session_id, "modeId": mode_id})
+        except Exception:
+            print("[WARN] session/set_mode failed — permission prompts may occur")
+
     async def send_prompt(self, prompt: str) -> None:
         """Send a prompt to the current session and wait for the agent to finish."""
         if not self._acp_session_id:

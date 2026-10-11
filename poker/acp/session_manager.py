@@ -45,9 +45,14 @@ class SessionManager:
             if existing and existing in self.active_sessions:
                 return existing
             if existing:
-                # DB has a session but agent is idle — load it into the client.
-                acp_id = await client.create_session(session_id=existing, project_id=project_id)
-                return acp_id
+                # DB has a session but agent is idle — set auto mode on it.
+                # Do NOT call create_session (which would create a new session);
+                # just ensure the permission mode is auto so the agent can act.
+                try:
+                    await client.set_mode("auto")
+                except Exception:
+                    print(f"[WARN] set_mode failed for existing session {existing}")
+                return existing
 
             # No existing session — create a new one and persist it.
             acp_id = await client.create_session(project_id=project_id)
