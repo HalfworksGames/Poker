@@ -105,12 +105,11 @@ async def handle_youtrack_webhook(request: Request):
         issue_id=issue_id,
         summary=summary,
         state=state,
-        event=event,
         author_name=author_name,
         author_login=author_login,
         comment_text=comment_text,
         skills=skills,
-        role_mentioned=role_mentioned,
+        role_name=role_name,
     )
 
     # Enqueue the event and kick off the project's queue worker.

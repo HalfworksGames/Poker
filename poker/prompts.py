@@ -4,15 +4,14 @@ def format_mention_prompt(
     issue_id: str,
     summary: str,
     state: str | None,
-    event: str,
     author_name: str,
     author_login: str,
     comment_text: str,
     skills: list[str] | None = None,
-    role_mentioned: str | None = None,
+    role_name: str | None = None,
 ) -> str:
     state_display = state or "Unknown"
-    role_display = f"@{role_mentioned}" if role_mentioned else "N/A"
+    role_display = role_name or "N/A"
     skills_section = ""
     if skills:
         skills_lines = "\n".join(f"- {s}" for s in skills)
@@ -25,9 +24,9 @@ def format_mention_prompt(
         f"Issue:     {issue_id} — \"{summary}\"\n"
         f"State:     {state_display}\n"
         f"Role:      {role_display}\n"
-        f"Event:     {event}\n"
         f"Author:    {author_name} (@{author_login})\n\n"
         f"---\n\n"
+        f"User @{author_login} mentioned you in a comment:\n\n"
         f"> {comment_text}\n\n"
         f"---\n\n"
         f"{skills_section}"
