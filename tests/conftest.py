@@ -78,6 +78,7 @@ def sample_db(db_path: Path) -> None:
     conn.close()
 
 
+@pytest.fixture()
 def populated_db(db_path: Path) -> sqlite3.Connection:
     """Create a database with sample sessions and queue items."""
     db_path.parent.mkdir(parents=True, exist_ok=True)
