@@ -13,7 +13,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from poker.webhook import handle_youtrack_webhook, register_webhook_routes
+from poker.webhook import handle_youtrack_webhook, register_webhook_routes, WEBHOOK_SECRET_HEADER
+
+WEBHOOK_SECRET = "test-webhook-secret"
 
 
 def _make_app() -> FastAPI:
@@ -57,6 +59,7 @@ def client(tmp_project):
         mock_config.return_value = {
             "acp": {"command": ["kimi", "acp"]},
             "youtrack": {"base_url": "http://localhost:8080", "token": "perm-test"},
+            "webhook": {"secret": "test-webhook-secret"},
             "projects": {"PRI": str(tmp_project)},
         }
         mock_poker.return_value = {
@@ -84,7 +87,7 @@ class TestWebhookFiltering:
     def test_drops_non_comment_events(self, client):
         c, mocks = client
         payload = _sample_payload(event="issueUpdated")
-        resp = c.post("/webhook/youtrack", json=payload)
+        resp = c.post("/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: WEBHOOK_SECRET})
         assert resp.status_code == 200
         data = resp.json()
         assert data["status"] == "ignored"
@@ -93,7 +96,25 @@ class TestWebhookFiltering:
     def test_drops_comments_without_agent_mention(self, client):
         c, mocks = client
         payload = _sample_payload(comment_text="just a regular comment")
-        resp = c.post("/webhook/youtrack", json=payload)
+        resp = c.post("/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: WEBHOOK_SECRET})
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["status"] == "ignored"
+        assert data["reason"] == "no agent mentioned"
+
+    def test_drops_agent_self_comments(self, client):
+        c, mocks = client
+        payload = _sample_payload(comment_text="I'm working on this", author_login="qwen")
+        resp = c.post("/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: WEBHOOK_SECRET})
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["status"] == "ignored"
+        assert data["reason"] == "no agent mentioned"
+
+    def test_drops_when_agent_not_mentioned(self, client):
+        c, mocks = client
+        payload = _sample_payload(comment_text="just a regular comment")
+        resp = c.post("/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: WEBHOOK_SECRET})
         assert resp.status_code == 200
         data = resp.json()
         assert data["status"] == "ignored"
@@ -101,13 +122,13 @@ class TestWebhookFiltering:
 
     def test_missing_required_fields_returns_400(self, client):
         c, mocks = client
-        resp = c.post("/webhook/youtrack", json={})
+        resp = c.post("/webhook/youtrack", json={}, headers={WEBHOOK_SECRET_HEADER: WEBHOOK_SECRET})
         assert resp.status_code == 400
 
     def test_missing_project_returns_404(self, client):
         c, mocks = client
         payload = _sample_payload(project_key="NONEXIST", project_path="/nope")
-        resp = c.post("/webhook/youtrack", json=payload)
+        resp = c.post("/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: WEBHOOK_SECRET})
         assert resp.status_code == 404
 
 
@@ -117,7 +138,7 @@ class TestAgentMentionRouting:
     def test_agent_mention_routes_to_role(self, client):
         c, mocks = client
         payload = _sample_payload(comment_text="hey @qwen please fix this")
-        resp = c.post("/webhook/youtrack", json=payload)
+        resp = c.post("/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: WEBHOOK_SECRET})
         assert resp.status_code == 200
         data = resp.json()
         assert data["status"] == "queued"
@@ -127,7 +148,7 @@ class TestAgentMentionRouting:
     def test_alice_mention_routes_to_reviewer(self, client):
         c, mocks = client
         payload = _sample_payload(comment_text="@alice please review this", author_login="bob")
-        resp = c.post("/webhook/youtrack", json=payload)
+        resp = c.post("/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: WEBHOOK_SECRET})
         assert resp.status_code == 200
         data = resp.json()
         assert data["status"] == "queued"
@@ -141,7 +162,7 @@ class TestAgentMentionRouting:
             comment_text="@alice @qwen take a look",
             author_login="alice",
         )
-        resp = c.post("/webhook/youtrack", json=payload)
+        resp = c.post("/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: WEBHOOK_SECRET})
         assert resp.status_code == 200
         data = resp.json()
         assert data["status"] == "queued"
@@ -165,7 +186,7 @@ class TestAgentMentionRouting:
                     "planner": {"skills": ["youtrack"], "agent": {"login": "alice"}},
                 }
             }
-            resp = c.post("/webhook/youtrack", json=payload)
+            resp = c.post("/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: WEBHOOK_SECRET})
             assert resp.status_code == 200
             data = resp.json()
             assert data["status"] == "ignored"
@@ -174,7 +195,7 @@ class TestAgentMentionRouting:
     def test_case_insensitive_mention(self, client):
         c, mocks = client
         payload = _sample_payload(comment_text="@QWEN help me")
-        resp = c.post("/webhook/youtrack", json=payload)
+        resp = c.post("/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: WEBHOOK_SECRET})
         assert resp.status_code == 200
         data = resp.json()
         assert data["status"] == "queued"
@@ -186,7 +207,7 @@ class TestEnqueueAndPrompt:
     def test_enqueues_with_correct_data(self, client):
         c, mocks = client
         payload = _sample_payload(comment_text="@alice review this", author_login="bob")
-        resp = c.post("/webhook/youtrack", json=payload)
+        resp = c.post("/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: WEBHOOK_SECRET})
 
         assert resp.status_code == 200
         data = resp.json()
@@ -208,7 +229,7 @@ class TestEnqueueAndPrompt:
     def test_prompt_contains_role(self, client):
         c, mocks = client
         payload = _sample_payload(comment_text="@alice fix it", author_login="bob")
-        resp = c.post("/webhook/youtrack", json=payload)
+        resp = c.post("/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: WEBHOOK_SECRET})
 
         prompt = mocks["enqueue"].call_args[0][3]
         assert "reviewer" in prompt
@@ -216,7 +237,7 @@ class TestEnqueueAndPrompt:
     def test_prompt_contains_mention_context(self, client):
         c, mocks = client
         payload = _sample_payload(comment_text="@qwen hello")
-        resp = c.post("/webhook/youtrack", json=payload)
+        resp = c.post("/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: WEBHOOK_SECRET})
 
         prompt = mocks["enqueue"].call_args[0][3]
         assert "User @bob mentioned you in a comment:" in prompt
@@ -224,15 +245,23 @@ class TestEnqueueAndPrompt:
     def test_prompt_contains_comment(self, client):
         c, mocks = client
         payload = _sample_payload(comment_text="@qwen Please fix the login form.")
-        resp = c.post("/webhook/youtrack", json=payload)
+        resp = c.post("/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: WEBHOOK_SECRET})
 
         prompt = mocks["enqueue"].call_args[0][3]
         assert "> @qwen Please fix the login form." in prompt
 
+    def test_prompt_no_event_field(self, client):
+        c, mocks = client
+        payload = _sample_payload(comment_text="@qwen check")
+        resp = c.post("/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: WEBHOOK_SECRET})
+
+        prompt = mocks["enqueue"].call_args[0][2]
+        assert "Event:" not in prompt
+
     def test_kicks_off_queue_worker(self, client):
         c, mocks = client
         payload = _sample_payload(comment_text="@alice go", author_login="bob")
-        resp = c.post("/webhook/youtrack", json=payload)
+        resp = c.post("/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: WEBHOOK_SECRET})
 
         assert resp.status_code == 200
         mocks["worker"].assert_called_once_with("PRI")
@@ -245,7 +274,7 @@ class TestEdgeCases:
         c, mocks = client
         payload = _sample_payload()
         payload["comments"] = []
-        resp = c.post("/webhook/youtrack", json=payload)
+        resp = c.post("/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: WEBHOOK_SECRET})
         assert resp.status_code == 200
         data = resp.json()
         assert data["status"] == "ignored"
@@ -257,7 +286,7 @@ class TestEdgeCases:
         with patch.object(webhook_mod, "load_project_poker_config") as mock_poker:
             mock_poker.return_value = None
             payload = _sample_payload(comment_text="@qwen hello")
-            resp = c.post("/webhook/youtrack", json=payload)
+            resp = c.post("/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: WEBHOOK_SECRET})
             assert resp.status_code == 200
             data = resp.json()
             assert data["status"] == "ignored"
@@ -267,10 +296,46 @@ class TestEdgeCases:
         """@qwen @alice should dispatch two events."""
         c, mocks = client
         payload = _sample_payload(comment_text="@qwen @alice work on this", author_login="bob")
-        resp = c.post("/webhook/youtrack", json=payload)
+        resp = c.post("/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: WEBHOOK_SECRET})
         assert resp.status_code == 200
         data = resp.json()
         assert data["status"] == "queued"
         assert len(data["roles"]) == 2
         # Two enqueue calls — one per mentioned agent
         assert mocks["enqueue"].call_count == 2
+
+
+# -- Authentication tests ----------------------------------------------------
+
+class TestWebhookAuthentication:
+    def test_missing_secret_returns_401(self, client):
+        c, mocks = client
+        payload = _sample_payload(comment_text="hello")
+        resp = c.post("/webhook/youtrack", json=payload)
+        assert resp.status_code == 401
+
+    def test_wrong_secret_returns_401(self, client):
+        c, mocks = client
+        payload = _sample_payload(comment_text="hello")
+        resp = c.post("/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: "wrong-secret"})
+        assert resp.status_code == 401
+        data = resp.json()
+        assert "secret" in data["detail"].lower()
+
+    def test_valid_secret_proceeds(self, client):
+        c, mocks = client
+        payload = _sample_payload(comment_text="@qwen go")
+        resp = c.post("/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: WEBHOOK_SECRET})
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["status"] == "queued"
+
+    def test_no_secret_config_skips_auth(self, client):
+        c, mocks = client
+        # Override config to have no webhook secret
+        mocks["config"].return_value["webhook"] = {}
+        payload = _sample_payload(comment_text="@qwen go")
+        resp = c.post("/webhook/youtrack", json=payload)
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["status"] == "queued"

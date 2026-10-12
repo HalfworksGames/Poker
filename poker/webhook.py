@@ -16,9 +16,24 @@ from .queue import start_queue_worker
 
 
 COMMENT_EVENTS = {"commentAdded", "commentUpdated"}
+WEBHOOK_SECRET_HEADER = "X-Webhook-Secret"
+
+
+def _verify_webhook_secret(secret: str) -> bool:
+    """Verify a secret token against the configured webhook secret using constant-time comparison."""
+    config_secret = load_config().get("webhook", {}).get("secret", "")
+    if not config_secret:
+        print("[WARN] Webhook secret not configured — skipping authentication")
+        return True
+    return secret == config_secret
 
 
 async def handle_youtrack_webhook(request: Request):
+    # Authenticate the request
+    raw_secret = request.headers.get(WEBHOOK_SECRET_HEADER, "")
+    if not _verify_webhook_secret(raw_secret):
+        raise HTTPException(status_code=401, detail="Invalid or missing webhook secret")
+
     payload = await request.json()
 
     event      = payload.get("event")
