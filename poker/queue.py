@@ -13,7 +13,15 @@ from .locks import _get_lock_manager
 
 # Tracks which projects currently have an active queue-worker loop.
 _queue_workers: dict[str, asyncio.Task] = {}
-_worker_spawn_lock = asyncio.Lock()  # guards _queue_workers mutations
+_worker_spawn_lock: asyncio.Lock | None = None  # guards _queue_workers mutations; lazily initialized
+
+
+async def _get_worker_spawn_lock() -> asyncio.Lock:
+    """Lazy-initialise the worker spawn lock (avoids event-loop issues at import time)."""
+    global _worker_spawn_lock
+    if _worker_spawn_lock is None:
+        _worker_spawn_lock = asyncio.Lock()
+    return _worker_spawn_lock
 
 
 async def drain_queue(project_id: str) -> None:
@@ -56,7 +64,7 @@ async def drain_queue(project_id: str) -> None:
 
             print(f"[QUEUE] Drain loop finished for project '{project_id}' — queue empty")
     finally:
-        async with _worker_spawn_lock:
+        async with await _get_worker_spawn_lock():
             _queue_workers.pop(project_id, None)
 
 
@@ -83,7 +91,7 @@ async def start_queue_worker(project_id: str) -> None:
     If a worker is already running for this project this call is a no-op
     — the existing loop will pick up new items on its next dequeue check.
     """
-    async with _worker_spawn_lock:
+    async with await _get_worker_spawn_lock():
         if project_id in _queue_workers:
             print(f"[QUEUE] Worker already running for project '{project_id}'")
             return
