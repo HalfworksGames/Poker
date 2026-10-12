@@ -125,7 +125,6 @@ async def handle_youtrack_webhook(request: Request):
             queue_id = await enqueue_event(project_id, issue_id, role_name, prompt, "pending")
             print(f"[QUEUE] Enqueued event {queue_id} for {issue_id} (project={project_id}, role={role_name})")
             queued_roles.append({"role": role_name, "queue_id": queue_id})
-
     asyncio.create_task(start_queue_worker(project_id))
 
     return JSONResponse(content={
