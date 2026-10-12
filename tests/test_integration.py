@@ -85,7 +85,7 @@ def integration_app(tmp_project, db_path):
     with patch.object(persistence_mod, "DB_PATH", db_path), \
          patch.object(sm_mod, "acp_client", real_acp), \
          patch.object(sm_mod, "acp_session_manager", real_sm), \
-         patch.object(webhook_mod, "load_config") as mock_config, \
+         patch("poker.config.load_config") as mock_config, \
          patch.object(webhook_mod, "load_project_poker_config") as mock_poker, \
          patch.object(webhook_mod, "start_queue_worker") as mock_worker:
 

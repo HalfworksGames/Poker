@@ -6,7 +6,7 @@ from ..persistence import (
     get_or_create_session,
     get_existing_session,
 )
-from ..config import load_config
+from ..config import get_config
 from ..persistence import DB_PATH
 
 
@@ -87,7 +87,7 @@ class SessionManager:
 async def init_acp() -> None:
     """Start the global ACP client and session manager."""
     global acp_client, acp_session_manager
-    config = load_config()
+    config = get_config()
     command = config.get("acp", {}).get("command", ["kimi", "acp"])
     acp_client = ACPClient(command)
     acp_session_manager = SessionManager(DB_PATH)

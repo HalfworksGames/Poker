@@ -49,7 +49,7 @@ def client(tmp_project):
     """FastAPI TestClient with config pointing to tmp_project."""
     app = _make_app()
     # Patch config to use tmp_project path
-    with patch("poker.webhook.load_config") as mock_config, \
+    with patch("poker.config.load_config") as mock_config, \
          patch("poker.webhook.load_project_poker_config") as mock_poker, \
          patch("poker.webhook.enqueue_event") as mock_enqueue, \
          patch("poker.webhook.start_queue_worker") as mock_worker:

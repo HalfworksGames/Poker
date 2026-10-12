@@ -2,7 +2,7 @@ import asyncio
 import json
 import subprocess
 
-from ..config import load_config
+from ..config import get_config
 
 
 class ACPClient:
@@ -156,7 +156,7 @@ class ACPClient:
         # Build cwd/mcpServers from project config (needed for both new and load).
         load_params: dict[str, object] = {}
         if project_id:
-            projects = load_config().get("projects", {})
+            projects = get_config().get("projects", {})
             cwd = projects.get(project_id)
             if cwd:
                 load_params["cwd"] = cwd

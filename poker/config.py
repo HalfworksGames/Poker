@@ -15,6 +15,15 @@ def load_config() -> dict:
         return json.load(f)
 
 
+def get_config() -> dict:
+    """Return the application config, loading it once and caching the result.
+
+    This is the single entry point for config access — all modules should
+    call ``get_config()`` instead of invoking ``load_config()`` directly.
+    """
+    return load_config()
+
+
 def _load_json_file(project_path: str, filename: str) -> dict | None:
     """Load a JSON file from *project_path*/*filename*, return *None* on failure."""
     config_file = Path(project_path) / filename

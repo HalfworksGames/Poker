@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 
-from .config import load_config, load_project_poker_config
+from .config import get_config, load_project_poker_config
 from .persistence import enqueue_event
 from .prompts import format_mention_prompt
 from .roles import resolve_agent_role
@@ -30,7 +30,10 @@ async def handle_youtrack_webhook(request: Request):
     if not event or not issue_id or not project_id:
         raise HTTPException(status_code=400, detail="Missing required webhook fields (event, id, project.key)")
 
-    config       = load_config()
+    config       = get_config()
+    agent_config = config.get("agent", {})
+    agent_login = agent_config.get("login", "")
+    agent_mention = agent_config.get("mention", f"@{agent_login}")
     project_map  = config.get("projects", {})
 
     # Resolve project path early
