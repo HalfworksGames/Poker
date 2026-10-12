@@ -117,7 +117,7 @@ class ACPClient:
         async with self._lock:
             self._request_id += 1
             req_id = self._request_id
-            future: asyncio.Future[dict] = asyncio.get_event_loop().create_future()
+            future: asyncio.Future[dict] = asyncio.get_running_loop().create_future()
             self._pending_responses[req_id] = future
             payload = {
                 "jsonrpc": "2.0",
