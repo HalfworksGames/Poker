@@ -317,8 +317,9 @@ class TestSessionReuse:
         # Drain both queue items
         await _drain("PRI", mocks)
 
-        # Session is reused — create_session called once, two prompts sent.
-        assert mocks["acp"].create_session.call_count == 1
+        # Session is reused — create_session called twice (once to create,
+        # once to load the existing session), two prompts sent.
+        assert mocks["acp"].create_session.call_count == 2
         assert mocks["acp"].send_prompt.call_count == 2
 
         # Only one session in DB for this ticket
