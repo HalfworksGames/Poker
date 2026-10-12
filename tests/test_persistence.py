@@ -113,9 +113,9 @@ class TestSessionCRUD:
             first = await p.get_or_create_session("PRI", "PRI-200", "reviewer", "sess_existing")
             assert first == "sess_existing"
 
-            # Call again — INSERT OR REPLACE overwrites the acp_session_id
+            # Call again — INSERT OR IGNORE preserves the original acp_session_id
             second = await p.get_or_create_session("PRI", "PRI-200", "reviewer", "sess_overwrite")
-            assert second == "sess_overwrite"
+            assert second == "sess_existing"
         finally:
             p.DB_PATH = original
 
@@ -154,17 +154,21 @@ class TestSessionCRUD:
         p.DB_PATH = db_path
 
         try:
-            # Insert same tuple twice — should be a no-op due to INSERT OR REPLACE
+            # Insert same tuple twice — second call is a no-op due to INSERT OR IGNORE
             await p.get_or_create_session("PRI", "PRI-400", "planner", "sess_1")
             await p.get_or_create_session("PRI", "PRI-400", "planner", "sess_2")
 
-            # Should still have exactly one row for this tuple
+            # Should still have exactly one row for this tuple, with original acp_session_id
             conn = sqlite3.connect(str(db_path))
             count = conn.execute(
                 "SELECT COUNT(*) FROM sessions WHERE project_id='PRI' AND ticket_id='PRI-400' AND ticket_role='planner'"
             ).fetchone()[0]
             conn.close()
             assert count == 1
+
+            # Original acp_session_id must be preserved
+            stored = p.get_existing_session("PRI", "PRI-400", "planner")
+            assert stored == "sess_1"
         finally:
             p.DB_PATH = original
 

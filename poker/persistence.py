@@ -68,7 +68,8 @@ async def init_db() -> None:
 async def get_or_create_session(project_id: str, ticket_id: str, state: str, acp_session_id: str) -> str:
     """Persist (or update) a session's last-active timestamp and return its ID.
 
-    Uses INSERT OR REPLACE to safely handle concurrent callers.
+    Uses INSERT OR IGNORE + UPDATE to preserve created_at and acp_session_id
+    on subsequent calls.
     Returns the acp_session_id.
     """
     ts = _now_iso()
@@ -76,8 +77,13 @@ async def get_or_create_session(project_id: str, ticket_id: str, state: str, acp
     async with _ensure_db() as conn:
         try:
             await conn.execute(
-                "INSERT OR REPLACE INTO sessions (project_id, ticket_id, ticket_role, acp_session_id, created_at, last_active_at) VALUES (?, ?, ?, ?, ?, ?)",
-                (project_id, ticket_id, state, acp_session_id, ts, ts),
+                "INSERT OR IGNORE INTO sessions (project_id, ticket_id, ticket_role, acp_session_id, created_at, last_active_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (project_id, ticket_id, role, acp_session_id, ts, ts),
+            )
+
+            await conn.execute(
+                "UPDATE sessions SET last_active_at = ? WHERE project_id = ? AND ticket_id = ? AND ticket_role = ?",
+                (ts, project_id, ticket_id, role),
             )
             await conn.commit()
             cur = await conn.execute(
