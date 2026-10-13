@@ -46,7 +46,7 @@ async def drain_queue(project_id: str) -> None:
                     conn = _ensure_db()
                     try:
                         row = conn.execute(
-                            "SELECT id, project_id, ticket_id, ticket_state, prompt FROM queue WHERE project_id = ? AND status = 'pending' ORDER BY id ASC LIMIT 1",
+                            "SELECT id, project_id, ticket_id, ticket_role, prompt FROM queue WHERE project_id = ? AND status = 'pending' ORDER BY id ASC LIMIT 1",
                             (project_id,),
                         ).fetchone()
                         if row:
@@ -59,7 +59,7 @@ async def drain_queue(project_id: str) -> None:
                         conn.close()
                 if row is None:
                     break
-                queue_id, evt_project_id, ticket_id, ticket_state, prompt = row
+                queue_id, evt_project_id, ticket_id, ticket_role, prompt = row
                 print(f"[QUEUE] Processing queue item {queue_id} for {ticket_id}")
 
                 try:
@@ -67,7 +67,7 @@ async def drain_queue(project_id: str) -> None:
                         ticket_id,
                         prompt,
                         project_id,
-                        ticket_state,
+                        ticket_role,
                     )
                     update_queue_status(queue_id, "completed")
                     print(f"[QUEUE] Completed queue item {queue_id} for {ticket_id}")

@@ -15,15 +15,14 @@ def tmp_project(tmp_path: Path) -> Path:
     """Create a temporary directory that looks like a project with .poker.json and config.json."""
     poker = {
         "roles": {
-            "planner": {"states": ["Plan"], "skills": ["youtrack", "planner"]},
-            "executor": {"states": ["Ready"], "skills": ["youtrack", "coder"]},
-            "reviewer": {"states": ["Review"], "skills": ["youtrack", "coder"]},
+            "planner": {"skills": ["youtrack", "planner"], "agent": {"login": "qwen"}},
+            "executor": {"skills": ["youtrack", "coder"], "agent": {"login": "qwen"}},
+            "reviewer": {"skills": ["youtrack", "coder"], "agent": {"login": "alice"}},
         }
     }
     (tmp_path / ".poker.json").write_text(json.dumps(poker))
 
     config = {
-        "agent": {"login": "qwen", "mention": "@qwen"},
         "acp": {"command": ["kimi", "acp"]},
         "youtrack": {"base_url": "http://localhost:8080", "token": "perm-test"},
         "projects": {"PRI": str(tmp_path)},
@@ -56,11 +55,11 @@ def sample_db(db_path: Path) -> sqlite3.Connection:
         CREATE TABLE IF NOT EXISTS sessions (
             project_id     TEXT,
             ticket_id      TEXT,
-            ticket_state   TEXT,
+            ticket_role    TEXT,
             acp_session_id TEXT PRIMARY KEY,
             created_at     TIMESTAMP,
             last_active_at TIMESTAMP,
-            UNIQUE(project_id, ticket_id, ticket_state)
+            UNIQUE(project_id, ticket_id, ticket_role)
         )
         """
     )
@@ -70,7 +69,7 @@ def sample_db(db_path: Path) -> sqlite3.Connection:
             id           INTEGER PRIMARY KEY,
             project_id   TEXT,
             ticket_id    TEXT,
-            ticket_state TEXT,
+            ticket_role  TEXT,
             prompt       TEXT,
             status       TEXT CHECK(status IN ('pending', 'running', 'completed', 'failed')),
             enqueued_at  TIMESTAMP
@@ -91,20 +90,20 @@ def populated_db(db_path: Path) -> sqlite3.Connection:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = _ensure_db()
     conn.execute(
-        "INSERT INTO sessions (project_id, ticket_id, ticket_state, acp_session_id, created_at, last_active_at) VALUES (?, ?, ?, ?, ?, ?)",
-        ("PRI", "PRI-1", "Plan", "session_abc", "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z"),
+        "INSERT INTO sessions (project_id, ticket_id, ticket_role, acp_session_id, created_at, last_active_at) VALUES (?, ?, ?, ?, ?, ?)",
+        ("PRI", "PRI-1", "planner", "session_abc", "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z"),
     )
     conn.execute(
-        "INSERT INTO sessions (project_id, ticket_id, ticket_state, acp_session_id, created_at, last_active_at) VALUES (?, ?, ?, ?, ?, ?)",
-        ("PRI", "PRI-1", "Ready", "session_def", "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z"),
+        "INSERT INTO sessions (project_id, ticket_id, ticket_role, acp_session_id, created_at, last_active_at) VALUES (?, ?, ?, ?, ?, ?)",
+        ("PRI", "PRI-1", "executor", "session_def", "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z"),
     )
     conn.execute(
-        "INSERT INTO queue (project_id, ticket_id, ticket_state, prompt, status, enqueued_at) VALUES (?, ?, ?, ?, ?, ?)",
-        ("PRI", "PRI-1", "Plan", "prompt text", "pending", "2026-01-01T00:00:00Z"),
+        "INSERT INTO queue (project_id, ticket_id, ticket_role, prompt, status, enqueued_at) VALUES (?, ?, ?, ?, ?, ?)",
+        ("PRI", "PRI-1", "planner", "prompt text", "pending", "2026-01-01T00:00:00Z"),
     )
     conn.execute(
-        "INSERT INTO queue (project_id, ticket_id, ticket_state, prompt, status, enqueued_at) VALUES (?, ?, ?, ?, ?, ?)",
-        ("PRI", "PRI-2", "Review", "prompt text 2", "failed", "2026-01-01T00:00:00Z"),
+        "INSERT INTO queue (project_id, ticket_id, ticket_role, prompt, status, enqueued_at) VALUES (?, ?, ?, ?, ?, ?)",
+        ("PRI", "PRI-2", "reviewer", "prompt text 2", "failed", "2026-01-01T00:00:00Z"),
     )
     conn.commit()
     conn.close()

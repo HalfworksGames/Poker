@@ -3,14 +3,12 @@ def format_mention_prompt(
     project_id: str,
     issue_id: str,
     summary: str,
-    state: str | None,
     author_name: str,
     author_login: str,
     comment_text: str,
     skills: list[str] | None = None,
     role_name: str | None = None,
 ) -> str:
-    state_display = state or "Unknown"
     role_display = role_name or "N/A"
     skills_section = ""
     if skills:
@@ -22,7 +20,6 @@ def format_mention_prompt(
         f"Timestamp: {timestamp}\n"
         f"Project:   {project_id}\n"
         f"Issue:     {issue_id} — \"{summary}\"\n"
-        f"State:     {state_display}\n"
         f"Role:      {role_display}\n"
         f"Author:    {author_name} (@{author_login})\n\n"
         f"---\n\n"

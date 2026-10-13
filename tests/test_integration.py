@@ -87,23 +87,20 @@ def integration_app(tmp_project, db_path):
          patch.object(sm_mod, "acp_session_manager", real_sm), \
          patch.object(webhook_mod, "load_config") as mock_config, \
          patch.object(webhook_mod, "load_project_poker_config") as mock_poker, \
-         patch.object(webhook_mod, "fetch_issue_state") as mock_state, \
          patch.object(webhook_mod, "start_queue_worker") as mock_worker:
 
         mock_config.return_value = {
-            "agent": {"login": "qwen", "mention": "@qwen"},
             "acp": {"command": ["kimi", "acp"]},
             "youtrack": {"base_url": "http://localhost:8080", "token": "perm-test"},
             "projects": {"PRI": str(tmp_project)},
         }
         mock_poker.return_value = {
             "roles": {
-                "planner": {"states": ["Plan"], "skills": ["youtrack", "planner"]},
-                "executor": {"states": ["Ready"], "skills": ["youtrack", "coder"]},
-                "reviewer": {"states": ["Review"], "skills": ["youtrack", "coder"]},
+                "planner": {"skills": ["youtrack", "planner"], "agent": {"login": "qwen"}},
+                "executor": {"skills": ["youtrack", "coder"], "agent": {"login": "qwen"}},
+                "reviewer": {"skills": ["youtrack", "reviewer"], "agent": {"login": "alice"}},
             }
         }
-        mock_state.return_value = "Ready"
 
         app = FastAPI()
         register_webhook_routes(app)
@@ -112,7 +109,6 @@ def integration_app(tmp_project, db_path):
         yield client, {
             "config": mock_config,
             "poker": mock_poker,
-            "state": mock_state,
             "acp": real_acp,
             "session_manager": real_sm,
             "db_path": db_path,
@@ -123,7 +119,7 @@ def integration_app(tmp_project, db_path):
 # Helpers
 # ---------------------------------------------------------------------------
 
-def _payload(event="commentAdded", comment_text="", author_login="alice",
+def _payload(event="commentAdded", comment_text="", author_login="bob",
              issue_id="PRI-42", summary="Test issue", project_key="PRI",
              timestamp="2026-10-11T12:00:00.000Z"):
     return {
@@ -163,7 +159,7 @@ class TestGoldenPath:
         client, mocks = integration_app
 
         payload = _payload(
-            comment_text="@qwen please fix the login bug",
+            comment_text="@alice please fix the login bug",
             issue_id="PRI-100",
             summary="Fix login bug",
         )
@@ -173,21 +169,21 @@ class TestGoldenPath:
         assert resp.status_code == 200
         data = resp.json()
         assert data["status"] == "queued"
-        assert data["role"] == "executor"
-        assert data["state"] == "Ready"
+        assert len(data["roles"]) == 1
+        assert data["roles"][0]["role"] == "reviewer"
 
         # --- Step 2: Verify queue item was created in DB ---
         db = _ensure_db()
         row = db.execute(
-            "SELECT id, project_id, ticket_id, ticket_state, status FROM queue WHERE ticket_id = ?",
+            "SELECT id, project_id, ticket_id, ticket_role, status FROM queue WHERE ticket_id = ?",
             ("PRI-100",),
         ).fetchone()
         db.close()
         assert row is not None, "Queue item was not created in DB"
-        queue_id, q_project, q_ticket, q_state, q_status = row
+        queue_id, q_project, q_ticket, q_role, q_status = row
         assert q_project == "PRI"
         assert q_ticket == "PRI-100"
-        assert q_state == "Ready"
+        assert q_role == "reviewer"
         assert q_status == "pending"
 
         # --- Step 3: Drain the queue (this calls run_agent → ACP) ---
@@ -207,68 +203,22 @@ class TestGoldenPath:
         # --- Step 6: Verify prompt was sent to ACP ---
         mocks["acp"].send_prompt.assert_called_once()
         prompt_arg = mocks["acp"].send_prompt.call_args[0][0]
-        assert "@qwen please fix the login bug" in prompt_arg
+        assert "@alice please fix the login bug" in prompt_arg
         assert "Role:" in prompt_arg
-        assert "executor" in prompt_arg
+        assert "reviewer" in prompt_arg
 
         # --- Step 7: Verify session was persisted to DB ---
         db = _ensure_db()
         sess_row = db.execute(
-            "SELECT project_id, ticket_id, ticket_state, acp_session_id FROM sessions WHERE ticket_id = ? AND ticket_state = ?",
-            ("PRI-100", "Ready"),
+            "SELECT project_id, ticket_id, ticket_role, acp_session_id FROM sessions WHERE ticket_id = ? AND ticket_role = ?",
+            ("PRI-100", "reviewer"),
         ).fetchone()
         db.close()
         assert sess_row is not None, "Session was not persisted to DB"
         assert sess_row[0] == "PRI"
         assert sess_row[1] == "PRI-100"
-        assert sess_row[2] == "Ready"
+        assert sess_row[2] == "reviewer"
         assert sess_row[3]  # non-empty acp_session_id
-
-
-# ---------------------------------------------------------------------------
-# Integration test: role mention routing through the full pipeline
-# ---------------------------------------------------------------------------
-
-class TestRoleMentionGoldenPath:
-    """A @role mention should route to the correct state and create a separate session."""
-
-    def test_role_mention_creates_separate_session(self, integration_app):
-        """@reviewer mention should route to Review state and create a Review session."""
-        client, mocks = integration_app
-
-        payload = _payload(
-            comment_text="@reviewer please review class Auth",
-            issue_id="PRI-200",
-            summary="Code review needed",
-            author_login="bob",
-        )
-
-        # Webhook should NOT call fetch_issue_state for role mentions
-        resp = client.post("/webhook/youtrack", json=payload)
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["status"] == "queued"
-        assert data["role"] == "reviewer"
-        assert data["state"] == "Review"
-        mocks["state"].assert_not_called()
-
-        # Drain queue
-        _drain("PRI", mocks)
-
-        # Verify prompt went to reviewer
-        prompt_arg = mocks["acp"].send_prompt.call_args[0][0]
-        assert "reviewer" in prompt_arg
-        assert "please review class Auth" in prompt_arg
-
-        # Verify session persisted for Review state
-        db = _ensure_db()
-        sess_row = db.execute(
-            "SELECT ticket_state, acp_session_id FROM sessions WHERE ticket_id = ?",
-            ("PRI-200",),
-        ).fetchone()
-        db.close()
-        assert sess_row is not None
-        assert sess_row[0] == "Review"
 
 
 # ---------------------------------------------------------------------------
@@ -284,7 +234,7 @@ class TestMultipleTickets:
 
         # First ticket
         resp1 = client.post("/webhook/youtrack", json=_payload(
-            comment_text="@qwen fix ticket one",
+            comment_text="@alice fix ticket one",
             issue_id="PRI-300",
             summary="Ticket one",
         ))
@@ -292,7 +242,7 @@ class TestMultipleTickets:
 
         # Second ticket
         resp2 = client.post("/webhook/youtrack", json=_payload(
-            comment_text="@qwen fix ticket two",
+            comment_text="@alice fix ticket two",
             issue_id="PRI-301",
             summary="Ticket two",
             timestamp="2026-10-11T14:01:00.000Z",
@@ -333,14 +283,14 @@ class TestSessionReuse:
 
         # First comment
         client.post("/webhook/youtrack", json=_payload(
-            comment_text="@qwen first comment",
+            comment_text="@alice first comment",
             issue_id="PRI-400",
             summary="Shared ticket",
         ))
 
         # Second comment (different timestamp to simulate real timing)
         client.post("/webhook/youtrack", json=_payload(
-            comment_text="@qwen second comment",
+            comment_text="@alice second comment",
             issue_id="PRI-400",
             summary="Shared ticket",
             timestamp="2026-10-11T15:01:00.000Z",
@@ -356,14 +306,14 @@ class TestSessionReuse:
         # Only one session in DB for this ticket
         db = _ensure_db()
         sess_row = db.execute(
-            "SELECT project_id, ticket_id, ticket_state, acp_session_id FROM sessions WHERE ticket_id = ? AND ticket_state = ?",
-            ("PRI-400", "Ready"),
+            "SELECT project_id, ticket_id, ticket_role, acp_session_id FROM sessions WHERE ticket_id = ? AND ticket_role = ?",
+            ("PRI-400", "reviewer"),
         ).fetchone()
         db.close()
         assert sess_row is not None
         assert sess_row[0] == "PRI"
         assert sess_row[1] == "PRI-400"
-        assert sess_row[2] == "Ready"
+        assert sess_row[2] == "reviewer"
         assert sess_row[3]  # non-empty acp_session_id
 
 
@@ -397,15 +347,14 @@ class TestFilteringIntegration:
         db.close()
         assert count == 0
 
-    def test_drops_agent_self_comment(self, integration_app):
-        """Comments by the agent itself should be ignored."""
+    def test_drops_when_no_agent_mentioned(self, integration_app):
+        """Comments without any agent mention should be ignored."""
         client, mocks = integration_app
 
         payload = _payload(
-            comment_text="@qwen I'm working on this",
+            comment_text="just a regular comment",
             issue_id="PRI-501",
-            summary="Agent self-comment",
-            author_login="qwen",
+            summary="No mention",
         )
         resp = client.post("/webhook/youtrack", json=payload)
         assert resp.status_code == 200
@@ -432,12 +381,12 @@ class TestQueuePersistence:
 
         # Enqueue two items
         client.post("/webhook/youtrack", json=_payload(
-            comment_text="@qwen first",
+            comment_text="@alice first",
             issue_id="PRI-600",
             summary="First",
         ))
         client.post("/webhook/youtrack", json=_payload(
-            comment_text="@qwen second",
+            comment_text="@alice second",
             issue_id="PRI-601",
             summary="Second",
             timestamp="2026-10-11T17:01:00.000Z",
@@ -465,3 +414,37 @@ class TestQueuePersistence:
         db.close()
         assert completed == 2
         assert running == 0
+
+
+# ---------------------------------------------------------------------------
+# Integration test: multiple mentions dispatch multiple events
+# ---------------------------------------------------------------------------
+
+class TestMultipleMentions:
+    """Multiple agent mentions in one comment should dispatch multiple events."""
+
+    def test_two_mentions_create_two_queue_items(self, integration_app):
+        """@alice @qwen should create two queue items with different roles."""
+        client, mocks = integration_app
+
+        payload = _payload(
+            comment_text="@alice @qwen work on this",
+            issue_id="PRI-700",
+            summary="Multi-mention",
+        )
+        resp = client.post("/webhook/youtrack", json=payload)
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["status"] == "queued"
+        assert len(data["roles"]) == 2
+
+        # Verify two queue items in DB
+        db = _ensure_db()
+        rows = db.execute(
+            "SELECT ticket_role FROM queue WHERE ticket_id = 'PRI-700' ORDER BY ticket_role"
+        ).fetchall()
+        db.close()
+        assert len(rows) == 2
+        roles = [r[0] for r in rows]
+        assert "reviewer" in roles
+        assert "planner" in roles or "executor" in roles

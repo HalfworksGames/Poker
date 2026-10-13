@@ -6,127 +6,111 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from poker.roles import (
-    resolve_role_for_state,
-    resolve_role_by_name,
-    resolve_role_mention_in_text,
+    validate_agent_roles,
+    resolve_agent_role,
 )
 
 
 def _poker_config() -> dict:
     return {
         "roles": {
-            "planner": {"states": ["Plan"], "skills": ["youtrack", "planner"]},
-            "executor": {"states": ["Ready"], "skills": ["youtrack", "coder"]},
-            "reviewer": {"states": ["Review"], "skills": ["youtrack", "coder"]},
+            "planner": {"skills": ["youtrack", "planner"], "agent": {"login": "qwen"}},
+            "executor": {"skills": ["youtrack", "coder"], "agent": {"login": "qwen"}},
+            "reviewer": {"skills": ["youtrack", "reviewer"], "agent": {"login": "alice"}},
         }
     }
 
 
-# -- resolve_role_for_state --------------------------------------------------
+# -- validate_agent_roles ----------------------------------------------------
 
-class TestResolveRoleForState:
-    def test_matches_known_state(self):
-        result = resolve_role_for_state(_poker_config(), "Ready")
-        assert result == ("executor", ["youtrack", "coder"])
-
-    def test_case_insensitive(self):
-        result = resolve_role_for_state(_poker_config(), "ready")
-        assert result is not None
-        assert result[0] == "executor"
-
-    def test_returns_none_for_unknown_state(self):
-        result = resolve_role_for_state(_poker_config(), "Unknown")
-        assert result is None
-
-    def test_returns_none_for_none_state(self):
-        result = resolve_role_for_state(_poker_config(), None)
-        assert result is None
-
-    def test_returns_none_for_empty_config(self):
-        result = resolve_role_for_state({}, "Ready")
-        assert result is None
-
-    def test_returns_none_for_none_config(self):
-        result = resolve_role_for_state(None, "Ready")
-        assert result is None
-
-    def test_multiple_states(self):
+class TestValidateAgentRoles:
+    def test_unique_logins_succeeds(self):
         config = {
             "roles": {
-                "reviewer": {"states": ["Review", "In Review"], "skills": ["youtrack"]},
+                "planner": {"skills": ["youtrack"], "agent": {"login": "qwen"}},
+                "reviewer": {"skills": ["youtrack"], "agent": {"login": "alice"}},
             }
         }
-        result = resolve_role_for_state(config, "In Review")
-        assert result == ("reviewer", ["youtrack"])
+        result = validate_agent_roles(config)
+        assert "qwen" in result
+        assert "alice" in result
+        assert result["qwen"] == ("planner", ["youtrack"])
+        assert result["alice"] == ("reviewer", ["youtrack"])
+
+    def test_duplicate_logins_rejected(self):
+        config = {
+            "roles": {
+                "planner": {"skills": ["youtrack"], "agent": {"login": "qwen"}},
+                "reviewer": {"skills": ["youtrack"], "agent": {"login": "qwen"}},
+            }
+        }
+        result = validate_agent_roles(config)
+        assert result == {}
+
+    def test_empty_config_returns_empty(self):
+        result = validate_agent_roles({})
+        assert result == {}
+
+    def test_none_config_returns_empty(self):
+        result = validate_agent_roles(None)
+        assert result == {}
+
+    def test_case_insensitive_login_match(self):
+        config = {
+            "roles": {
+                "planner": {"skills": ["youtrack"], "agent": {"login": "Qwen"}},
+                "reviewer": {"skills": ["youtrack"], "agent": {"login": "qwen"}},
+            }
+        }
+        result = validate_agent_roles(config)
+        assert result == {}  # Qwen and qwen are duplicates
+
+    def test_role_without_agent_login_skipped(self):
+        config = {
+            "roles": {
+                "planner": {"skills": ["youtrack"], "agent": {"login": "qwen"}},
+                "orphan": {"skills": ["youtrack"]},  # no agent.login
+            }
+        }
+        result = validate_agent_roles(config)
+        assert "qwen" in result
+        assert len(result) == 1
 
 
-# -- resolve_role_by_name ----------------------------------------------------
+# -- resolve_agent_role ------------------------------------------------------
 
-class TestResolveRoleByName:
-    def test_matches_known_role(self):
-        result = resolve_role_by_name(_poker_config(), "planner")
-        assert result == ("planner", ["youtrack", "planner"], "Plan")
-
-    def test_case_insensitive(self):
-        result = resolve_role_by_name(_poker_config(), "PLANNER")
+class TestResolveAgentRole:
+    def test_resolves_known_login(self):
+        result = resolve_agent_role(_poker_config(), "qwen")
         assert result is not None
-        assert result[0] == "planner"
+        role_name, agent_login, skills = result
+        # qwen owns both planner and executor — should return the first one found
+        assert role_name in ("planner", "executor")
+        assert agent_login == "qwen"
 
-    def test_returns_none_for_unknown_role(self):
-        result = resolve_role_by_name(_poker_config(), "unknown")
-        assert result is None
-
-    def test_returns_none_for_empty_config(self):
-        result = resolve_role_by_name({}, "planner")
-        assert result is None
-
-    def test_returns_none_for_none_config(self):
-        result = resolve_role_by_name(None, "planner")
-        assert result is None
-
-
-# -- resolve_role_mention_in_text --------------------------------------------
-
-class TestResolveRoleMentionInText:
-    def test_mentions_role_at_start(self):
-        result = resolve_role_mention_in_text(_poker_config(), "@executor please fix this")
-        assert result is not None
-        assert result[0] == "executor"
-
-    def test_mentions_role_in_middle(self):
-        result = resolve_role_mention_in_text(_poker_config(), "see @reviewer for the code changes")
+    def test_resolves_other_agent(self):
+        result = resolve_agent_role(_poker_config(), "alice")
         assert result is not None
         assert result[0] == "reviewer"
+        assert result[1] == "alice"
 
-    def test_mentions_role_at_end(self):
-        result = resolve_role_mention_in_text(_poker_config(), "looking at the spec @planner")
-        assert result is not None
-        assert result[0] == "planner"
-
-    def test_case_insensitive_mention(self):
-        result = resolve_role_mention_in_text(_poker_config(), "@EXECUTOR do the thing")
-        assert result is not None
-        assert result[0] == "executor"
-
-    def test_no_mention(self):
-        result = resolve_role_mention_in_text(_poker_config(), "just a regular comment")
+    def test_unknown_login_returns_none(self):
+        result = resolve_agent_role(_poker_config(), "bob")
         assert result is None
 
-    def test_similar_word_not_matched(self):
-        """@executor should not match @executives or @pre-executor."""
-        result = resolve_role_mention_in_text(_poker_config(), "@executives look at this")
-        assert result is None
-
-    def test_first_match_wins(self):
-        """If multiple roles are mentioned, the first one wins."""
-        result = resolve_role_mention_in_text(_poker_config(), "@planner then @reviewer")
+    def test_case_insensitive_login(self):
+        result = resolve_agent_role(_poker_config(), "QWEN")
         assert result is not None
-        assert result[0] == "planner"
+        assert result[1] == "qwen"
 
-    def test_empty_config(self):
-        result = resolve_role_mention_in_text({}, "@executor")
+    def test_empty_config_returns_none(self):
+        result = resolve_agent_role({}, "qwen")
         assert result is None
 
-    def test_none_config(self):
-        result = resolve_role_mention_in_text(None, "@executor")
+    def test_none_config_returns_none(self):
+        result = resolve_agent_role(None, "qwen")
+        assert result is None
+
+    def test_empty_login_returns_none(self):
+        result = resolve_agent_role(_poker_config(), "")
         assert result is None

@@ -26,7 +26,7 @@ def _make_client(app: FastAPI) -> TestClient:
     return TestClient(app)
 
 
-def _sample_payload(event="commentAdded", comment_text="", author_login="alice",
+def _sample_payload(event="commentAdded", comment_text="", author_login="bob",
                     issue_id="PRI-42", summary="Test issue", project_key="PRI",
                     project_path="/nonexistent"):
     return {
@@ -51,24 +51,21 @@ def client(tmp_project):
     # Patch config to use tmp_project path
     with patch("poker.webhook.load_config") as mock_config, \
          patch("poker.webhook.load_project_poker_config") as mock_poker, \
-         patch("poker.webhook.fetch_issue_state") as mock_state, \
          patch("poker.webhook.enqueue_event") as mock_enqueue, \
          patch("poker.webhook.start_queue_worker") as mock_worker:
 
         mock_config.return_value = {
-            "agent": {"login": "qwen", "mention": "@qwen"},
             "acp": {"command": ["kimi", "acp"]},
             "youtrack": {"base_url": "http://localhost:8080", "token": "perm-test"},
             "projects": {"PRI": str(tmp_project)},
         }
         mock_poker.return_value = {
             "roles": {
-                "planner": {"states": ["Plan"], "skills": ["youtrack", "planner"]},
-                "executor": {"states": ["Ready"], "skills": ["youtrack", "coder"]},
-                "reviewer": {"states": ["Review"], "skills": ["youtrack", "coder"]},
+                "planner": {"skills": ["youtrack", "planner"], "agent": {"login": "qwen"}},
+                "executor": {"skills": ["youtrack", "coder"], "agent": {"login": "qwen"}},
+                "reviewer": {"skills": ["youtrack", "reviewer"], "agent": {"login": "alice"}},
             }
         }
-        mock_state.return_value = "Ready"
         mock_enqueue.return_value = 1
         mock_worker.return_value = None
 
@@ -76,7 +73,6 @@ def client(tmp_project):
         yield client, {
             "config": mock_config,
             "poker": mock_poker,
-            "state": mock_state,
             "enqueue": mock_enqueue,
             "worker": mock_worker,
         }
@@ -94,31 +90,14 @@ class TestWebhookFiltering:
         assert data["status"] == "ignored"
         assert data["event"] == "issueUpdated"
 
-    def test_drops_comments_without_author(self, client):
-        c, mocks = client
-        payload = _sample_payload(comment_text="hello", author_login="")
-        # Empty author_login should not match agent_login "qwen"
-        resp = c.post("/webhook/youtrack", json=payload)
-        assert resp.status_code == 200
-        # Should proceed to mention check and fail
-
-    def test_drops_agent_self_comments(self, client):
-        c, mocks = client
-        payload = _sample_payload(comment_text="I'm working on this", author_login="qwen")
-        resp = c.post("/webhook/youtrack", json=payload)
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["status"] == "ignored"
-        assert data["reason"] == "agent-authored"
-
-    def test_drops_when_agent_not_mentioned(self, client):
+    def test_drops_comments_without_agent_mention(self, client):
         c, mocks = client
         payload = _sample_payload(comment_text="just a regular comment")
         resp = c.post("/webhook/youtrack", json=payload)
         assert resp.status_code == 200
         data = resp.json()
         assert data["status"] == "ignored"
-        assert data["reason"] == "agent not mentioned"
+        assert data["reason"] == "no agent mentioned"
 
     def test_missing_required_fields_returns_400(self, client):
         c, mocks = client
@@ -132,54 +111,67 @@ class TestWebhookFiltering:
         assert resp.status_code == 404
 
 
-# -- Role mention routing ----------------------------------------------------
+# -- Agent mention routing ---------------------------------------------------
 
-class TestRoleMentionRouting:
-    def test_role_mention_routes_to_role_state(self, client):
+class TestAgentMentionRouting:
+    def test_agent_mention_routes_to_role(self, client):
         c, mocks = client
-        payload = _sample_payload(comment_text="hey @reviewer please check this")
+        payload = _sample_payload(comment_text="hey @qwen please fix this")
         resp = c.post("/webhook/youtrack", json=payload)
         assert resp.status_code == 200
         data = resp.json()
         assert data["status"] == "queued"
-        assert data["role"] == "reviewer"
-        assert data["state"] == "Review"
-        # Should NOT call fetch_issue_state since role mention bypasses it
-        mocks["state"].assert_not_called()
+        assert len(data["roles"]) == 1
+        assert data["roles"][0]["role"] in ("planner", "executor")
 
-    def test_executor_role_mention(self, client):
+    def test_alice_mention_routes_to_reviewer(self, client):
         c, mocks = client
-        payload = _sample_payload(comment_text="@executor fix the bug")
-        resp = c.post("/webhook/youtrack", json=payload)
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["role"] == "executor"
-        assert data["state"] == "Ready"
-
-    def test_planner_role_mention(self, client):
-        c, mocks = client
-        payload = _sample_payload(comment_text="@planner update the spec")
-        resp = c.post("/webhook/youtrack", json=payload)
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["role"] == "planner"
-        assert data["state"] == "Plan"
-
-
-# -- Account mention routing -------------------------------------------------
-
-class TestAccountMentionRouting:
-    def test_account_mention_routes_by_state(self, client):
-        c, mocks = client
-        payload = _sample_payload(comment_text="@qwen can you look at this")
+        payload = _sample_payload(comment_text="@alice please review this", author_login="bob")
         resp = c.post("/webhook/youtrack", json=payload)
         assert resp.status_code == 200
         data = resp.json()
         assert data["status"] == "queued"
-        # Should call fetch_issue_state to determine routing
-        mocks["state"].assert_called_once_with("PRI-42", mocks["config"].return_value)
+        assert len(data["roles"]) == 1
+        assert data["roles"][0]["role"] == "reviewer"
 
-    def test_account_mention_case_insensitive(self, client):
+    def test_mention_excludes_comment_author(self, client):
+        """Alice should not be dispatched for her own @alice mentions."""
+        c, mocks = client
+        payload = _sample_payload(
+            comment_text="@alice @qwen take a look",
+            author_login="alice",
+        )
+        resp = c.post("/webhook/youtrack", json=payload)
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["status"] == "queued"
+        # Only qwen should be queued (alice is the author)
+        assert len(data["roles"]) == 1
+        assert data["roles"][0]["role"] in ("planner", "executor")
+
+    def test_all_mentions_are_author_returns_ignored(self, client):
+        """If all mentioned agents are the comment author, return ignored."""
+        c, mocks = client
+        payload = _sample_payload(
+            comment_text="@alice @qwen do this",
+            author_login="alice",
+        )
+        # Note: qwen is also mentioned, so it should still be queued
+        # To test "all ignored", we need a config where alice owns all roles
+        import poker.webhook as webhook_mod
+        with patch.object(webhook_mod, "load_project_poker_config") as mock_poker:
+            mock_poker.return_value = {
+                "roles": {
+                    "planner": {"skills": ["youtrack"], "agent": {"login": "alice"}},
+                }
+            }
+            resp = c.post("/webhook/youtrack", json=payload)
+            assert resp.status_code == 200
+            data = resp.json()
+            assert data["status"] == "ignored"
+            assert data["reason"] == "all mentioned agents are the comment author"
+
+    def test_case_insensitive_mention(self, client):
         c, mocks = client
         payload = _sample_payload(comment_text="@QWEN help me")
         resp = c.post("/webhook/youtrack", json=payload)
@@ -193,59 +185,52 @@ class TestAccountMentionRouting:
 class TestEnqueueAndPrompt:
     def test_enqueues_with_correct_data(self, client):
         c, mocks = client
-        payload = _sample_payload(comment_text="@reviewer review this")
+        payload = _sample_payload(comment_text="@alice review this", author_login="bob")
         resp = c.post("/webhook/youtrack", json=payload)
 
         assert resp.status_code == 200
         data = resp.json()
         assert data["issue"] == "PRI-42"
-        assert data["state"] == "Review"
-        assert data["role"] == "reviewer"
-        assert data["skills"] == ["youtrack", "coder"]
+        assert len(data["roles"]) == 1
+        assert data["roles"][0]["role"] == "reviewer"
 
         # Verify enqueue was called
         mocks["enqueue"].assert_called_once()
         call_args = mocks["enqueue"].call_args
         assert call_args[0][0] == "PRI"
         assert call_args[0][1] == "PRI-42"
-        assert call_args[0][2] == "Review"
-        assert call_args[0][4] == "pending"
+        # 3rd positional = prompt text
+        assert isinstance(call_args[0][2], str)
+        assert call_args[0][3] == "pending"
+        assert call_args[1]["ticket_role"] == "reviewer"
 
     def test_prompt_contains_role(self, client):
         c, mocks = client
-        payload = _sample_payload(comment_text="@executor fix it")
+        payload = _sample_payload(comment_text="@alice fix it", author_login="bob")
         resp = c.post("/webhook/youtrack", json=payload)
 
-        prompt = mocks["enqueue"].call_args[0][3]
-        assert "Role:      executor" in prompt
+        prompt = mocks["enqueue"].call_args[0][2]
+        assert "Role:      reviewer" in prompt
 
     def test_prompt_contains_mention_context(self, client):
         c, mocks = client
         payload = _sample_payload(comment_text="@qwen hello")
         resp = c.post("/webhook/youtrack", json=payload)
 
-        prompt = mocks["enqueue"].call_args[0][3]
-        assert "User @alice mentioned you in a comment:" in prompt
+        prompt = mocks["enqueue"].call_args[0][2]
+        assert "User @bob mentioned you in a comment:" in prompt
 
     def test_prompt_contains_comment(self, client):
         c, mocks = client
         payload = _sample_payload(comment_text="@qwen Please fix the login form.")
         resp = c.post("/webhook/youtrack", json=payload)
 
-        prompt = mocks["enqueue"].call_args[0][3]
+        prompt = mocks["enqueue"].call_args[0][2]
         assert "> @qwen Please fix the login form." in prompt
-
-    def test_prompt_no_event_field(self, client):
-        c, mocks = client
-        payload = _sample_payload(comment_text="@reviewer check")
-        resp = c.post("/webhook/youtrack", json=payload)
-
-        prompt = mocks["enqueue"].call_args[0][3]
-        assert "Event:" not in prompt
 
     def test_kicks_off_queue_worker(self, client):
         c, mocks = client
-        payload = _sample_payload(comment_text="@executor go")
+        payload = _sample_payload(comment_text="@alice go", author_login="bob")
         resp = c.post("/webhook/youtrack", json=payload)
 
         assert resp.status_code == 200
@@ -255,16 +240,6 @@ class TestEnqueueAndPrompt:
 # -- Edge cases --------------------------------------------------------------
 
 class TestEdgeCases:
-    def test_unhandled_state_returns_ignored(self, client):
-        c, mocks = client
-        mocks["state"].return_value = "Blocked"
-        payload = _sample_payload(comment_text="@qwen help")
-        resp = c.post("/webhook/youtrack", json=payload)
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["status"] == "ignored"
-        assert "unhandled state" in data["reason"]
-
     def test_no_comments_returns_ignored(self, client):
         c, mocks = client
         payload = _sample_payload()
@@ -274,3 +249,27 @@ class TestEdgeCases:
         data = resp.json()
         assert data["status"] == "ignored"
         assert data["reason"] == "no comments"
+
+    def test_no_poker_config_returns_ignored(self, client):
+        c, mocks = client
+        import poker.webhook as webhook_mod
+        with patch.object(webhook_mod, "load_project_poker_config") as mock_poker:
+            mock_poker.return_value = None
+            payload = _sample_payload(comment_text="@qwen hello")
+            resp = c.post("/webhook/youtrack", json=payload)
+            assert resp.status_code == 200
+            data = resp.json()
+            assert data["status"] == "ignored"
+            assert data["reason"] == "no .poker.json in project"
+
+    def test_multiple_mentions_dispatch_multiple_events(self, client):
+        """@qwen @alice should dispatch two events."""
+        c, mocks = client
+        payload = _sample_payload(comment_text="@qwen @alice work on this", author_login="bob")
+        resp = c.post("/webhook/youtrack", json=payload)
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["status"] == "queued"
+        assert len(data["roles"]) == 2
+        # Two enqueue calls — one per mentioned agent
+        assert mocks["enqueue"].call_count == 2

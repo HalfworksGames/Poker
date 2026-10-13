@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import re
 from datetime import datetime, timezone
 
 from fastapi import FastAPI, HTTPException, Request
@@ -10,8 +11,7 @@ from fastapi.responses import JSONResponse
 from .config import load_config, load_project_poker_config
 from .persistence import enqueue_event
 from .prompts import format_mention_prompt
-from .roles import resolve_role_for_state, resolve_role_mention_in_text
-from .youtrack import fetch_issue_state
+from .roles import resolve_agent_role
 from .queue import start_queue_worker
 
 
@@ -31,9 +31,6 @@ async def handle_youtrack_webhook(request: Request):
         raise HTTPException(status_code=400, detail="Missing required webhook fields (event, id, project.key)")
 
     config       = load_config()
-    agent_config = config.get("agent", {})
-    agent_login = agent_config.get("login", "")
-    agent_mention = agent_config.get("mention", f"@{agent_login}")
     project_map  = config.get("projects", {})
 
     # Resolve project path early
@@ -56,78 +53,71 @@ async def handle_youtrack_webhook(request: Request):
     author_login = comment.get("author", {}).get("login", "")
     author_name  = comment.get("author", {}).get("fullName", "Unknown")
 
-    if author_login == agent_login:
-        print(f"[FILTER] Dropping {event} — authored by agent")
-        return JSONResponse(content={"status": "ignored", "reason": "agent-authored", "event": event})
-
-    # On-demand .poker.json role resolution
+    # Load merged project config (includes roles, youtrack from .poker.user.json)
     poker_config = load_project_poker_config(project_path)
     if not poker_config:
         print(f"[FILTER] Dropping {event} — .poker.json not found in '{project_path}'")
         return JSONResponse(content={"status": "ignored", "reason": "no .poker.json in project", "event": event, "issue": issue_id})
 
-    # 1. Try role mention first (e.g. @reviewer)
-    role_match = resolve_role_mention_in_text(poker_config, comment_text)
+    # Collect all known agent logins from roles
+    roles = poker_config.get("roles", {})
+    agent_logins = set()
+    for role_data in roles.values():
+        agent = role_data.get("agent", {})
+        if isinstance(agent, dict):
+            login = agent.get("login", "")
+        else:
+            login = str(agent or "")
+        if login:
+            agent_logins.add(login.lower())
+    agent_logins = list(agent_logins)
 
-    if role_match:
-        role_name, skills, routing_state = role_match
-        print(f"[ROLE] Role mention '{role_name}' resolved to state '{routing_state}'")
-        state = routing_state
-        role_mentioned = role_name
-    else:
-        # 2. Fall back to account mention → use ticket's current state
-        if agent_mention.lower() not in comment_text.lower():
-            print(f"[FILTER] Dropping {event} — agent not mentioned")
-            return JSONResponse(content={"status": "ignored", "reason": "agent not mentioned", "event": event})
+    # Scan for @<agent_login> mentions (case-insensitive word-boundary match)
+    mentioned_logins = set()
+    if agent_logins:
+        for login in agent_logins:
+            if re.search(rf'@{re.escape(login)}\b', comment_text, re.IGNORECASE):
+                mentioned_logins.add(login)
 
-        state = await fetch_issue_state(issue_id, config)
-        print(f"[YOUTRACK] Resolved State for {issue_id}: '{state}'")
-        role_mentioned = None
+    if not mentioned_logins:
+        return JSONResponse(content={"status": "ignored", "reason": "no agent mentioned", "event": event})
 
-        if not state:
-            print(f"[FILTER] Dropping {event} — could not resolve state for {issue_id}")
-            return JSONResponse(content={"status": "ignored", "reason": "unresolved state", "event": event, "issue": issue_id})
+    # Dispatch one event per mentioned agent (excluding the comment author)
+    queued_roles = []
+    for mentioned_login in mentioned_logins:
+        # Skip if the mentioned agent is the comment author (loop prevention)
+        if mentioned_login == author_login.lower():
+            print(f"[FILTER] Dropping {event} — {mentioned_login} is the comment author")
+            continue
 
-    # Resolve role for the determined state
-    matched_role = resolve_role_for_state(poker_config, state)
-    if not matched_role:
-        print(f"[FILTER] Dropping {event} — state '{state}' has no responsible role in .poker.json")
-        return JSONResponse(content={"status": "ignored", "reason": f"unhandled state '{state}'", "event": event, "issue": issue_id, "state": state})
+        role_result = resolve_agent_role(poker_config, mentioned_login)
+        if role_result:
+            role_name, role_agent_login, skills = role_result
+            prompt = format_mention_prompt(
+                timestamp=timestamp,
+                project_id=project_id,
+                issue_id=issue_id,
+                summary=summary,
+                author_name=author_name,
+                author_login=author_login,
+                comment_text=comment_text,
+                skills=skills,
+                role_name=role_name,
+            )
+            queue_id = enqueue_event(project_id, issue_id, prompt, "pending", ticket_role=role_name)
+            print(f"[QUEUE] Enqueued event {queue_id} for {issue_id} (project={project_id}, role={role_name})")
+            queued_roles.append({"role": role_name, "queue_id": queue_id})
 
-    role_name, skills = matched_role
-    print(f"[ROLE] Matched role '{role_name}' with skills {skills} for state '{state}'")
-
-    prompt = format_mention_prompt(
-        timestamp=timestamp,
-        project_id=project_id,
-        issue_id=issue_id,
-        summary=summary,
-        state=state,
-        author_name=author_name,
-        author_login=author_login,
-        comment_text=comment_text,
-        skills=skills,
-        role_name=role_name,
-    )
-
-    # Enqueue the event and kick off the project's queue worker.
-    # The webhook returns immediately; actual agent execution happens in drain_queue.
-    queue_id = enqueue_event(project_id, issue_id, state, prompt, "pending")
-    print(f"[QUEUE] Enqueued event {queue_id} for {issue_id} (project={project_id})")
     asyncio.create_task(start_queue_worker(project_id))
 
-    return JSONResponse(
-        content={
-            "status": "queued",
-            "queue_id": queue_id,
-            "event": event,
-            "issue": issue_id,
-            "state": state,
-            "role": role_name,
-            "skills": skills,
-            "project_path": project_path,
-        },
-    )
+    return JSONResponse(content={
+        "status": "queued" if queued_roles else "ignored",
+        "event": event,
+        "issue": issue_id,
+        "roles": queued_roles,
+        "reason": "all mentioned agents are the comment author" if not queued_roles else None,
+        "project_path": project_path,
+    })
 
 
 def register_webhook_routes(app: FastAPI) -> None:

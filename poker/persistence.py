@@ -24,11 +24,11 @@ def _ensure_db() -> sqlite3.Connection:
             id             INTEGER PRIMARY KEY,
             project_id     TEXT,
             ticket_id      TEXT,
-            ticket_state   TEXT,
+            ticket_role    TEXT,
             acp_session_id TEXT,
             created_at     TIMESTAMP,
             last_active_at TIMESTAMP,
-            UNIQUE(project_id, ticket_id, ticket_state)
+            UNIQUE(project_id, ticket_id, ticket_role)
         )
         """
     )
@@ -38,7 +38,7 @@ def _ensure_db() -> sqlite3.Connection:
             id           INTEGER PRIMARY KEY,
             project_id   TEXT,
             ticket_id    TEXT,
-            ticket_state TEXT,
+            ticket_role  TEXT,
             prompt       TEXT,
             status       TEXT CHECK(status IN ('pending', 'running', 'completed', 'failed')),
             enqueued_at  TIMESTAMP
@@ -60,7 +60,7 @@ def init_db() -> None:
         conn.close()
 
 
-def get_or_create_session(project_id: str, ticket_id: str, state: str, acp_session_id: str) -> str:
+def get_or_create_session(project_id: str, ticket_id: str, role: str, acp_session_id: str) -> str:
     """Persist (or update) a session's last-active timestamp and return its ID.
 
     Uses INSERT OR REPLACE to safely handle concurrent callers.
@@ -72,76 +72,76 @@ def get_or_create_session(project_id: str, ticket_id: str, state: str, acp_sessi
         conn = _ensure_db()
         try:
             conn.execute(
-                "INSERT OR REPLACE INTO sessions (project_id, ticket_id, ticket_state, acp_session_id, created_at, last_active_at) VALUES (?, ?, ?, ?, ?, ?)",
-                (project_id, ticket_id, state, acp_session_id, ts, ts),
+                "INSERT OR REPLACE INTO sessions (project_id, ticket_id, ticket_role, acp_session_id, created_at, last_active_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (project_id, ticket_id, role, acp_session_id, ts, ts),
             )
             conn.commit()
             row = conn.execute(
-                "SELECT acp_session_id FROM sessions WHERE project_id = ? AND ticket_id = ? AND ticket_state = ?",
-                (project_id, ticket_id, state),
+                "SELECT acp_session_id FROM sessions WHERE project_id = ? AND ticket_id = ? AND ticket_role = ?",
+                (project_id, ticket_id, role),
             ).fetchone()
         except Exception:
             import traceback
-            print(f"[ERROR] Failed to persist session for {ticket_id} ({project_id}/{state}):")
+            print(f"[ERROR] Failed to persist session for {ticket_id} ({project_id}/{role}):")
             traceback.print_exc()
         finally:
             conn.close()
     return row[0] if row else acp_session_id
 
 
-def get_existing_session(project_id: str, ticket_id: str, state: str) -> str | None:
+def get_existing_session(project_id: str, ticket_id: str, role: str) -> str | None:
     """Return the persisted *acp_session_id* for the tuple, or *None*."""
     with _db_lock:
         conn = _ensure_db()
         try:
             row = conn.execute(
-                "SELECT acp_session_id FROM sessions WHERE project_id = ? AND ticket_id = ? AND ticket_state = ?",
-                (project_id, ticket_id, state),
+                "SELECT acp_session_id FROM sessions WHERE project_id = ? AND ticket_id = ? AND ticket_role = ?",
+                (project_id, ticket_id, role),
             ).fetchone()
             return row[0] if row else None
         except Exception:
             import traceback
-            print(f"[ERROR] Failed to look up existing session for {ticket_id} ({project_id}/{state}):")
+            print(f"[ERROR] Failed to look up existing session for {ticket_id} ({project_id}/{role}):")
             traceback.print_exc()
             return None
         finally:
             conn.close()
 
 
-def update_session_active(project_id: str, ticket_id: str, state: str, acp_session_id: str) -> None:
+def update_session_active(project_id: str, ticket_id: str, role: str, acp_session_id: str) -> None:
     """Update the last_active_at timestamp for a session."""
     ts = _now_iso()
     with _db_lock:
         conn = _ensure_db()
         try:
             conn.execute(
-                "UPDATE sessions SET last_active_at = ? WHERE project_id = ? AND ticket_id = ? AND ticket_state = ?",
-                (ts, project_id, ticket_id, state),
+                "UPDATE sessions SET last_active_at = ? WHERE project_id = ? AND ticket_id = ? AND ticket_role = ?",
+                (ts, project_id, ticket_id, role),
             )
             conn.commit()
         except Exception:
             import traceback
-            print(f"[ERROR] Failed to update session active for {ticket_id} ({project_id}/{state}):")
+            print(f"[ERROR] Failed to update session active for {ticket_id} ({project_id}/{role}):")
             traceback.print_exc()
         finally:
             conn.close()
 
 
-def enqueue_event(project_id: str, ticket_id: str, ticket_state: str, prompt: str, status: str = "pending") -> int:
+def enqueue_event(project_id: str, ticket_id: str, prompt: str, status: str = "pending", ticket_role: str | None = None) -> int:
     """Insert an event into the queue. Returns the queue item id."""
     ts = _now_iso()
     with _db_lock:
         conn = _ensure_db()
         try:
             cursor = conn.execute(
-                "INSERT INTO queue (project_id, ticket_id, ticket_state, prompt, status, enqueued_at) VALUES (?, ?, ?, ?, ?, ?)",
-                (project_id, ticket_id, ticket_state, prompt, status, ts),
+                "INSERT INTO queue (project_id, ticket_id, ticket_role, prompt, status, enqueued_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (project_id, ticket_id, ticket_role, prompt, status, ts),
             )
             conn.commit()
             return cursor.lastrowid
         except Exception:
             import traceback
-            print(f"[ERROR] Failed to enqueue event for {ticket_id} ({project_id}/{ticket_state}):")
+            print(f"[ERROR] Failed to enqueue event for {ticket_id} ({project_id}):")
             traceback.print_exc()
             return -1
         finally:
@@ -151,14 +151,14 @@ def enqueue_event(project_id: str, ticket_id: str, ticket_state: str, prompt: st
 def dequeue_next_event(project_id: str) -> tuple | None:
     """Atomically return the oldest pending event for a project and mark it running.
 
-    Returns (id, project_id, ticket_id, ticket_state, prompt) or None if queue is empty.
+    Returns (id, project_id, ticket_id, ticket_role, prompt) or None if queue is empty.
     """
     row = None
     with _db_lock:
         conn = _ensure_db()
         try:
             row = conn.execute(
-                "SELECT id, project_id, ticket_id, ticket_state, prompt FROM queue WHERE project_id = ? AND status = 'pending' ORDER BY id ASC LIMIT 1",
+                "SELECT id, project_id, ticket_id, ticket_role, prompt FROM queue WHERE project_id = ? AND status = 'pending' ORDER BY id ASC LIMIT 1",
                 (project_id,),
             ).fetchone()
             if row:

@@ -18,9 +18,9 @@ async def run_agent(
     ticket_id: str,
     prompt: str,
     project_id: str,
-    state: str,
+    role: str,
 ) -> None:
-    """Send *prompt* to the ACP client for the given (project, ticket, state) tuple.
+    """Send *prompt* to the ACP client for the given (project, ticket, role) tuple.
 
     Uses the global *acp_client* and *acp_session_manager* to create or reuse
     an ACP session, then sends the prompt and waits for the agent to finish.
@@ -28,9 +28,9 @@ async def run_agent(
     if not session_manager.acp_client or not session_manager.acp_session_manager:
         raise RuntimeError("ACP client not initialised — call init_acp() first")
 
-    # Get or create an ACP session for this (project, ticket, state) tuple.
+    # Get or create an ACP session for this (project, ticket, role) tuple.
     acp_session_id = await session_manager.acp_session_manager.get_or_create_acp_session(
-        project_id, ticket_id, state, session_manager.acp_client,
+        project_id, ticket_id, role, session_manager.acp_client,
     )
     original_session_id = acp_session_id
     client = session_manager.acp_session_manager.get_active_client(acp_session_id) or session_manager.acp_client
@@ -43,7 +43,7 @@ async def run_agent(
     try:
         await client.send_prompt(prompt)
     finally:
-        update_session_active(project_id, ticket_id, state, acp_session_id)
+        update_session_active(project_id, ticket_id, role, acp_session_id)
         # Only unregister if this session wasn't replaced by a newer one.
         if acp_session_id == original_session_id:
             session_manager.acp_session_manager.unregister_active(acp_session_id)

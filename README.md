@@ -1,6 +1,6 @@
 # Agent Poker
 
-A lightweight webhook middleware that bridges **JetBrains YouTrack** and AI coding agents via the **Agent Control Protocol (ACP)**. It receives event notifications from YouTrack, routes them to the correct agent based on role mentions or ticket state, and manages persistent ACP sessions so each agent maintains context across interactions.
+A lightweight webhook middleware that bridges **JetBrains YouTrack** and AI coding agents via the **Agent Control Protocol (ACP)**. It receives event notifications from YouTrack, routes them to the correct agent based on `@<agent_login>` mentions, and manages persistent ACP sessions so each agent maintains context across interactions.
 
 ---
 
@@ -28,73 +28,58 @@ A lightweight webhook middleware that bridges **JetBrains YouTrack** and AI codi
 
 ### How Routing Works
 
-Poker uses a two-tier routing system to direct comments to the right agent session:
+Poker dispatches events when a comment mentions an agent's YouTrack login:
 
-1. **Role mention** — If a comment contains `@<rolename>` (e.g. `@reviewer`, `@executor`), the comment is routed to the ACP session for that role, regardless of the ticket's current state.
-2. **Account mention** — If a comment contains the agent account mention (e.g. `@qwen`), the comment is routed to the ACP session for the role responsible for the ticket's current state.
-
-State changes alone do not trigger agents. An agent is only invoked when it is mentioned — either explicitly by role (`@reviewer`) or by the shared agent account (`@qwen`), in which case the ticket's state determines which role's session receives it.
-
-### Key Behaviours
-
-- **Session persistence:** Each `(project, ticket, state)` tuple maps to a persistent ACP session. Comments on the same ticket in the same state resume the same conversation.
-- **Role-based sessions:** Mentioning `@reviewer` on a ticket in any state routes to the reviewer session. Switching states creates or resumes a different session.
-- **Loop prevention:** Events authored by the agent's own YouTrack account are silently dropped.
+1. **Agent mention** — If a comment contains `@<agent_login>` (e.g. `@qwen`), an event is dispatched for the role that agent owns on that ticket.
+2. **Multiple mentions** — Each `@<agent_login>` mention dispatches independently. `@qwen @alice` creates two separate events.
+3. **Loop prevention** — The comment author is never dispatched for their own mentions.
+4. **Session persistence:** Each `(project, ticket, role)` tuple maps to a persistent ACP session. Comments on the same ticket and role resume the same conversation.
+5. **Role-based sessions:** Each role on each ticket gets its own session. Mentioning `@qwen` on ticket PRJ-123 dispatches whichever role `qwen` owns (e.g., `planner`).
 
 ---
+
+# Getting Started
 
 ## Configuration
 
 ### Global Config (`config.json`)
 
-Create `config.json` in the project root:
+Poker looks for the configuration file in the current working directory.
 
 ```json
 {
-  "agent": {
-    "login": "qwen",
-    "mention": "@qwen"
-  },
   "acp": {
     "command": ["kimi", "acp"]
   },
-  "youtrack": {
-    "base_url": "http://localhost:8080",
-    "token": "perm-your-token-here"
-  },
   "projects": {
-    "PRJ": "/home/user/projects/my-project"
+    "PRJ": "/home/user/project/MyProject"
   }
 }
 ```
 
 | Field | Description |
 |-------|-------------|
-| `agent.login` | YouTrack username of the shared agent account. Used to suppress recursive loops. |
-| `agent.mention` | Mention string to detect in comments (case-insensitive). Defaults to `@<login>`. |
 | `acp.command` | Command to launch the ACP-compatible agent. Default: `["kimi", "acp"]`. |
-| `youtrack.base_url` | Base URL of your YouTrack instance. |
-| `youtrack.token` | YouTrack API personal access token **for the agent account**. |
 | `projects` | Map of YouTrack project keys to local absolute directory paths. |
 
 ### Project Config (`.poker.json`)
 
-Create `.poker.json` inside each project directory to define roles, states, and skills:
+Create `.poker.json` inside each project directory to define roles, agent assignments, and skills:
 
 ```json
 {
   "roles": {
     "planner": {
-      "states": ["Plan"],
-      "skills": ["youtrack", "planner"]
+      "skills": ["youtrack", "planner"],
+      "agent": { "login": "planner" }
     },
     "coder": {
-      "states": ["Ready"],
-      "skills": ["youtrack", "coder"]
+      "skills": ["youtrack", "coder"],
+      "agent": { "login": "coder" }
     },
     "reviewer": {
-      "states": ["Review"],
-      "skills": ["youtrack", "reviewer"]
+      "skills": ["youtrack", "reviewer"],
+      "agent": { "login": "reviewer" }
     }
   }
 }
@@ -103,8 +88,24 @@ Create `.poker.json` inside each project directory to define roles, states, and 
 | Field | Description |
 |-------|-------------|
 | `roles` | Map of role names to their configurations. |
-| `roles.<name>.states` | YouTrack state(s) this role is responsible for. Each role maps to one primary state. |
-| `roles.<name>.skills` | Space-separated skill names suggested to the agent. |
+| `roles.<name>.skills` | List of skill names suggested to the agent. |
+| `roles.<name>.agent.login` | YouTrack `@login` of the agent that owns this role. Each login maps to exactly one role. |
+
+### Per-project Secrets (`.poker.user.json`)
+
+Create `.poker.user.json` inside each project directory to store secrets (gitignored). This file is deep-merged over `.poker.json` with user values taking precedence:
+
+```json
+{
+  "youtrack": {
+    "base_url": "http://localhost:8080",
+    "token": "perm-your-token-here"
+  }
+}
+```
+
+> [!IMPORTANT]
+> Add `.poker.user.json` to `.gitignore` — it contains sensitive credentials.
 
 ---
 
@@ -126,8 +127,6 @@ YouTrack sends webhook notifications for events via the **Webhook Triggers** app
    ```
    http://host.docker.internal:9000/webhook/youtrack
    ```
-
-   *(Use your host's IP or hostname if Poker runs outside Docker.)*
 
 3. Save the settings.
 
@@ -184,3 +183,4 @@ Poker persists state (sessions and event queue) in SQLite at `~/.cache/poker/pok
 ## License
 
 This project is licensed under the MIT license. See the LICENSE file for the full text.
+
