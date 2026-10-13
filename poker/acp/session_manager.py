@@ -5,8 +5,6 @@ from .client import ACPClient
 from ..persistence import (
     get_or_create_session,
     get_existing_session,
-    _db_lock,
-    _ensure_db,
 )
 from ..config import load_config
 from ..persistence import DB_PATH
@@ -36,12 +34,12 @@ class SessionManager:
     # -- public API ---------------------------------------------------------
 
     async def get_or_create_acp_session(
-        self, project_id: str, ticket_id: str, role: str, client: ACPClient,
+        self, project_id: str, ticket_id: str, state: str, client: ACPClient,
     ) -> str:
         """Return an existing *acp_session_id* or create a new one for the tuple."""
         async with self._session_lock:
             # Check in-memory first (fast path during active runs).
-            existing = get_existing_session(project_id, ticket_id, role)
+            existing = await get_existing_session(project_id, ticket_id, state)
             if existing and existing in self.active_sessions:
                 return existing
             if existing:
@@ -57,12 +55,12 @@ class SessionManager:
             # No existing session — create a new one and persist it.
             acp_id = await client.create_session(project_id=project_id)
             try:
-                get_or_create_session(
-                    project_id, ticket_id, role, acp_id,
+                await get_or_create_session(
+                    project_id, ticket_id, state, acp_id,
                 )
             except Exception:
                 import traceback
-                print(f"[ERROR] Failed to persist session {acp_id} for {ticket_id} ({project_id}/{role}):")
+                print(f"[ERROR] Failed to persist session {acp_id} for {ticket_id} ({project_id}/{state}:")
                 traceback.print_exc()
             return acp_id
 
@@ -78,21 +76,12 @@ class SessionManager:
         """Mark a session as no longer running an agent turn."""
         self.active_sessions.pop(acp_session_id, None)
 
-    def is_session_active(self, project_id: str, ticket_id: str, role: str) -> bool:
+    async def is_session_active(self, project_id: str, ticket_id: str, state: str) -> bool:
         """Check whether a ticket has an active ACP session right now."""
-        row = None
-        with _db_lock:
-            conn = _ensure_db()
-            try:
-                row = conn.execute(
-                    "SELECT acp_session_id FROM sessions WHERE project_id = ? AND ticket_id = ? AND ticket_role = ?",
-                    (project_id, ticket_id, role),
-                ).fetchone()
-            finally:
-                conn.close()
+        row = await get_existing_session(project_id, ticket_id, state)
         if not row:
             return False
-        return row[0] in self.active_sessions if row[0] else False
+        return row in self.active_sessions
 
 
 async def init_acp() -> None:

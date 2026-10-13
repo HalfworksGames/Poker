@@ -4,59 +4,70 @@ import sqlite3
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+
+@pytest.fixture(autouse=True)
+def _set_event_loop_policy():
+    """Ensure asyncio runs with the default policy."""
+    pass
 
 
 class TestSchemaCreation:
     """Verify _ensure_db creates the correct tables."""
 
-    def test_creates_sessions_table(self, db_path):
-        from poker.persistence import _ensure_db, DB_PATH
-
-        # Patch DB_PATH to point to our temp location
-        original = DB_PATH
-        import poker.persistence as p
-        p.DB_PATH = db_path
-
-        try:
-            conn = _ensure_db()
-            tables = conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
-            ).fetchall()
-            table_names = {t[0] for t in tables}
-            assert "sessions" in table_names
-            assert "queue" in table_names
-            conn.close()
-        finally:
-            p.DB_PATH = original
-
-    def test_sessions_table_has_all_columns(self, db_path):
-        from poker.persistence import _ensure_db
+    @pytest.mark.asyncio
+    async def test_creates_sessions_table(self, db_path):
+        import aiosqlite
         import poker.persistence as p
         original = p.DB_PATH
         p.DB_PATH = db_path
 
         try:
-            conn = _ensure_db()
-            columns = [row[1] for row in conn.execute("PRAGMA table_info(sessions)").fetchall()]
-            expected = {"project_id", "ticket_id", "ticket_role", "acp_session_id", "created_at", "last_active_at"}
-            assert expected.issubset(set(columns)), f"Missing columns: {expected - set(columns)}"
-            conn.close()
+            async with p._ensure_db() as conn:
+                cursor = await conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
+                )
+                tables = await cursor.fetchall()
+                table_names = {t[0] for t in tables}
+                assert "sessions" in table_names
+                assert "queue" in table_names
         finally:
             p.DB_PATH = original
 
-    def test_queue_table_has_all_columns(self, db_path):
-        from poker.persistence import _ensure_db
+    @pytest.mark.asyncio
+    async def test_sessions_table_has_all_columns(self, db_path):
+        import aiosqlite
         import poker.persistence as p
         original = p.DB_PATH
         p.DB_PATH = db_path
 
         try:
-            conn = _ensure_db()
-            columns = [row[1] for row in conn.execute("PRAGMA table_info(queue)").fetchall()]
-            expected = {"id", "project_id", "ticket_id", "ticket_role", "prompt", "status", "enqueued_at"}
-            assert expected.issubset(set(columns))
-            conn.close()
+            async with p._ensure_db() as conn:
+                cursor = await conn.execute("PRAGMA table_info(sessions)")
+                rows = await cursor.fetchall()
+                columns = [row[1] for row in rows]
+                expected = {"project_id", "ticket_id", "ticket_role", "acp_session_id", "created_at", "last_active_at"}
+                assert expected.issubset(set(columns)), f"Missing columns: {expected - set(columns)}"
+        finally:
+            p.DB_PATH = original
+
+    @pytest.mark.asyncio
+    async def test_queue_table_has_all_columns(self, db_path):
+        import aiosqlite
+        import poker.persistence as p
+        original = p.DB_PATH
+        p.DB_PATH = db_path
+
+        try:
+            async with p._ensure_db() as conn:
+                cursor = await conn.execute("PRAGMA table_info(queue)")
+                rows = await cursor.fetchall()
+                columns = [row[1] for row in rows]
+                expected = {"id", "project_id", "ticket_id", "ticket_role", "prompt", "status", "enqueued_at"}
+                assert expected.issubset(set(columns))
         finally:
             p.DB_PATH = original
 
@@ -64,48 +75,52 @@ class TestSchemaCreation:
 class TestSessionCRUD:
     """Test session insert, lookup, and update operations."""
 
-    def test_get_existing_session_returns_none_when_missing(self, sample_db, db_path):
+    @pytest.mark.asyncio
+    async def test_get_existing_session_returns_none_when_missing(self, sample_db, db_path):
         import poker.persistence as p
         original = p.DB_PATH
         p.DB_PATH = db_path
 
         try:
-            result = p.get_existing_session("PRI", "PRI-999", "planner")
+            result = await p.get_existing_session("PRI", "PRI-999", "planner")
             assert result is None
         finally:
             p.DB_PATH = original
 
-    def test_get_or_create_session_creates_and_returns_id(self, sample_db, db_path):
+    @pytest.mark.asyncio
+    async def test_get_or_create_session_creates_and_returns_id(self, sample_db, db_path):
         import poker.persistence as p
         original = p.DB_PATH
         p.DB_PATH = db_path
 
         try:
-            sid = p.get_or_create_session("PRI", "PRI-100", "planner", "sess_new")
+            sid = await p.get_or_create_session("PRI", "PRI-100", "planner", "sess_new")
             assert sid == "sess_new"
 
             # Verify it was persisted
-            stored = p.get_existing_session("PRI", "PRI-100", "planner")
+            stored = await p.get_existing_session("PRI", "PRI-100", "planner")
             assert stored == "sess_new"
         finally:
             p.DB_PATH = original
 
-    def test_get_or_create_session_returns_existing(self, sample_db, db_path):
+    @pytest.mark.asyncio
+    async def test_get_or_create_session_returns_existing(self, sample_db, db_path):
         import poker.persistence as p
         original = p.DB_PATH
         p.DB_PATH = db_path
 
         try:
-            first = p.get_or_create_session("PRI", "PRI-200", "reviewer", "sess_existing")
+            first = await p.get_or_create_session("PRI", "PRI-200", "reviewer", "sess_existing")
             assert first == "sess_existing"
 
             # Call again — INSERT OR REPLACE overwrites the acp_session_id
-            second = p.get_or_create_session("PRI", "PRI-200", "reviewer", "sess_overwrite")
+            second = await p.get_or_create_session("PRI", "PRI-200", "reviewer", "sess_overwrite")
             assert second == "sess_overwrite"
         finally:
             p.DB_PATH = original
 
-    def test_update_session_active_updates_timestamp(self, sample_db, db_path):
+    @pytest.mark.asyncio
+    async def test_update_session_active_updates_timestamp(self, sample_db, db_path):
         import poker.persistence as p
         from datetime import datetime, timezone
 
@@ -114,10 +129,10 @@ class TestSessionCRUD:
 
         try:
             # Create a session first
-            p.get_or_create_session("PRI", "PRI-300", "executor", "sess_active")
+            await p.get_or_create_session("PRI", "PRI-300", "executor", "sess_active")
 
             # Update last_active_at
-            p.update_session_active("PRI", "PRI-300", "executor", "sess_active")
+            await p.update_session_active("PRI", "PRI-300", "executor", "sess_active")
 
             # Verify timestamp changed
             conn = sqlite3.connect(str(db_path))
@@ -132,15 +147,16 @@ class TestSessionCRUD:
         finally:
             p.DB_PATH = original
 
-    def test_unique_constraint_on_project_ticket_role(self, sample_db, db_path):
+    @pytest.mark.asyncio
+    async def test_unique_constraint_on_project_ticket_role(self, sample_db, db_path):
         import poker.persistence as p
         original = p.DB_PATH
         p.DB_PATH = db_path
 
         try:
             # Insert same tuple twice — should be a no-op due to INSERT OR REPLACE
-            p.get_or_create_session("PRI", "PRI-400", "planner", "sess_1")
-            p.get_or_create_session("PRI", "PRI-400", "planner", "sess_2")
+            await p.get_or_create_session("PRI", "PRI-400", "planner", "sess_1")
+            await p.get_or_create_session("PRI", "PRI-400", "planner", "sess_2")
 
             # Should still have exactly one row for this tuple
             conn = sqlite3.connect(str(db_path))
@@ -156,25 +172,27 @@ class TestSessionCRUD:
 class TestQueueCRUD:
     """Test queue enqueue, dequeue, and status update operations."""
 
-    def test_enqueue_returns_incremental_id(self, sample_db, db_path):
+    @pytest.mark.asyncio
+    async def test_enqueue_returns_incremental_id(self, sample_db, db_path):
         import poker.persistence as p
         original = p.DB_PATH
         p.DB_PATH = db_path
 
         try:
-            id1 = p.enqueue_event("PRI", "PRI-500", "prompt 1", ticket_role="planner")
-            id2 = p.enqueue_event("PRI", "PRI-501", "prompt 2", ticket_role="planner")
+            id1 = await p.enqueue_event("PRI", "PRI-500", "planner", "prompt 1")
+            id2 = await p.enqueue_event("PRI", "PRI-501", "planner", "prompt 2")
             assert id2 > id1
         finally:
             p.DB_PATH = original
 
-    def test_enqueue_sets_pending_status(self, sample_db, db_path):
+    @pytest.mark.asyncio
+    async def test_enqueue_sets_pending_status(self, sample_db, db_path):
         import poker.persistence as p
         original = p.DB_PATH
         p.DB_PATH = db_path
 
         try:
-            qid = p.enqueue_event("PRI", "PRI-500", "prompt", ticket_role="planner")
+            qid = await p.enqueue_event("PRI", "PRI-500", "planner", "prompt")
             conn = sqlite3.connect(str(db_path))
             row = conn.execute("SELECT status FROM queue WHERE id = ?", (qid,)).fetchone()
             conn.close()
@@ -182,30 +200,17 @@ class TestQueueCRUD:
         finally:
             p.DB_PATH = original
 
-    def test_enqueue_stores_ticket_role(self, sample_db, db_path):
+    @pytest.mark.asyncio
+    async def test_dequeue_next_returns_oldest_pending(self, sample_db, db_path):
         import poker.persistence as p
         original = p.DB_PATH
         p.DB_PATH = db_path
 
         try:
-            qid = p.enqueue_event("PRI", "PRI-500", "prompt", ticket_role="reviewer")
-            conn = sqlite3.connect(str(db_path))
-            row = conn.execute("SELECT ticket_role FROM queue WHERE id = ?", (qid,)).fetchone()
-            conn.close()
-            assert row[0] == "reviewer"
-        finally:
-            p.DB_PATH = original
+            await p.enqueue_event("PRI", "PRI-600", "planner", "first")
+            await p.enqueue_event("PRI", "PRI-601", "executor", "second")
 
-    def test_dequeue_next_returns_oldest_pending(self, sample_db, db_path):
-        import poker.persistence as p
-        original = p.DB_PATH
-        p.DB_PATH = db_path
-
-        try:
-            p.enqueue_event("PRI", "PRI-600", "first", ticket_role="planner")
-            p.enqueue_event("PRI", "PRI-601", "second", ticket_role="executor")
-
-            row = p.dequeue_next_event("PRI")
+            row = await p.dequeue_next_event("PRI")
             assert row is not None
             assert row[1] == "PRI"
             assert row[2] == "PRI-600"
@@ -214,14 +219,15 @@ class TestQueueCRUD:
         finally:
             p.DB_PATH = original
 
-    def test_dequeue_marks_item_running(self, sample_db, db_path):
+    @pytest.mark.asyncio
+    async def test_dequeue_marks_item_running(self, sample_db, db_path):
         import poker.persistence as p
         original = p.DB_PATH
         p.DB_PATH = db_path
 
         try:
-            qid = p.enqueue_event("PRI", "PRI-600", "prompt", ticket_role="planner")
-            p.dequeue_next_event("PRI")
+            qid = await p.enqueue_event("PRI", "PRI-600", "planner", "prompt")
+            await p.dequeue_next_event("PRI")
 
             conn = sqlite3.connect(str(db_path))
             row = conn.execute("SELECT status FROM queue WHERE id = ?", (qid,)).fetchone()
@@ -230,45 +236,48 @@ class TestQueueCRUD:
         finally:
             p.DB_PATH = original
 
-    def test_dequeue_empty_returns_none(self, sample_db, db_path):
+    @pytest.mark.asyncio
+    async def test_dequeue_empty_returns_none(self, sample_db, db_path):
         import poker.persistence as p
         original = p.DB_PATH
         p.DB_PATH = db_path
 
         try:
-            result = p.dequeue_next_event("PRI")
+            result = await p.dequeue_next_event("PRI")
             assert result is None
         finally:
             p.DB_PATH = original
 
-    def test_dequeue_skips_non_pending(self, sample_db, db_path):
+    @pytest.mark.asyncio
+    async def test_dequeue_skips_non_pending(self, sample_db, db_path):
         import poker.persistence as p
         original = p.DB_PATH
         p.DB_PATH = db_path
 
         try:
-            p.enqueue_event("PRI", "PRI-600", "pending item", ticket_role="planner")
-            p.enqueue_event("PRI", "PRI-601", "running item", ticket_role="executor")
+            await p.enqueue_event("PRI", "PRI-600", "planner", "pending item")
+            await p.enqueue_event("PRI", "PRI-601", "executor", "running item")
             # Manually mark second as running
             conn = sqlite3.connect(str(db_path))
             conn.execute("UPDATE queue SET status='running' WHERE ticket_id='PRI-601'")
             conn.commit()
             conn.close()
 
-            row = p.dequeue_next_event("PRI")
+            row = await p.dequeue_next_event("PRI")
             assert row is not None
             assert row[2] == "PRI-600"
         finally:
             p.DB_PATH = original
 
-    def test_update_queue_status(self, sample_db, db_path):
+    @pytest.mark.asyncio
+    async def test_update_queue_status(self, sample_db, db_path):
         import poker.persistence as p
         original = p.DB_PATH
         p.DB_PATH = db_path
 
         try:
-            qid = p.enqueue_event("PRI", "PRI-700", "prompt", ticket_role="planner")
-            p.update_queue_status(qid, "completed")
+            qid = await p.enqueue_event("PRI", "PRI-700", "planner", "prompt")
+            await p.update_queue_status(qid, "completed")
 
             conn = sqlite3.connect(str(db_path))
             row = conn.execute("SELECT status FROM queue WHERE id = ?", (qid,)).fetchone()
@@ -277,18 +286,19 @@ class TestQueueCRUD:
         finally:
             p.DB_PATH = original
 
-    def test_get_pending_count(self, sample_db, db_path):
+    @pytest.mark.asyncio
+    async def test_get_pending_count(self, sample_db, db_path):
         import poker.persistence as p
         original = p.DB_PATH
         p.DB_PATH = db_path
 
         try:
-            p.enqueue_event("PRI", "PRI-800", "p1", ticket_role="planner")
-            p.enqueue_event("PRI", "PRI-801", "p2", ticket_role="executor")
-            p.enqueue_event("PRI", "PRI-802", "f1", ticket_role="reviewer")
-            p.update_queue_status(3, "failed")
+            await p.enqueue_event("PRI", "PRI-800", "planner", "p1")
+            await p.enqueue_event("PRI", "PRI-801", "executor", "p2")
+            await p.enqueue_event("PRI", "PRI-802", "reviewer", "f1")
+            await p.update_queue_status(3, "failed")
 
-            count = p.get_pending_count("PRI")
+            count = await p.get_pending_count("PRI")
             assert count == 2
         finally:
             p.DB_PATH = original

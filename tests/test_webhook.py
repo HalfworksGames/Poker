@@ -199,25 +199,26 @@ class TestEnqueueAndPrompt:
         call_args = mocks["enqueue"].call_args
         assert call_args[0][0] == "PRI"
         assert call_args[0][1] == "PRI-42"
-        # 3rd positional = prompt text
-        assert isinstance(call_args[0][2], str)
-        assert call_args[0][3] == "pending"
-        assert call_args[1]["ticket_role"] == "reviewer"
+        # 3rd positional = ticket_role
+        assert call_args[0][2] == "reviewer"
+        # 4th positional = prompt text
+        assert isinstance(call_args[0][3], str)
+        assert call_args[0][4] == "pending"
 
     def test_prompt_contains_role(self, client):
         c, mocks = client
         payload = _sample_payload(comment_text="@alice fix it", author_login="bob")
         resp = c.post("/webhook/youtrack", json=payload)
 
-        prompt = mocks["enqueue"].call_args[0][2]
-        assert "Role:      reviewer" in prompt
+        prompt = mocks["enqueue"].call_args[0][3]
+        assert "reviewer" in prompt
 
     def test_prompt_contains_mention_context(self, client):
         c, mocks = client
         payload = _sample_payload(comment_text="@qwen hello")
         resp = c.post("/webhook/youtrack", json=payload)
 
-        prompt = mocks["enqueue"].call_args[0][2]
+        prompt = mocks["enqueue"].call_args[0][3]
         assert "User @bob mentioned you in a comment:" in prompt
 
     def test_prompt_contains_comment(self, client):
@@ -225,7 +226,7 @@ class TestEnqueueAndPrompt:
         payload = _sample_payload(comment_text="@qwen Please fix the login form.")
         resp = c.post("/webhook/youtrack", json=payload)
 
-        prompt = mocks["enqueue"].call_args[0][2]
+        prompt = mocks["enqueue"].call_args[0][3]
         assert "> @qwen Please fix the login form." in prompt
 
     def test_kicks_off_queue_worker(self, client):

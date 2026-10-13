@@ -38,16 +38,14 @@ def db_path(tmp_path: Path) -> Path:
 
 
 @pytest.fixture()
-def sample_db(db_path: Path) -> sqlite3.Connection:
-    """Create a database with the current schema and return an open connection."""
-    import sys
-    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-    from poker.persistence import _ensure_db
+def sample_db(db_path: Path) -> None:
+    """Create a database with the current schema.
 
+    Tables are pre-created so async tests can rely on them existing without
+    needing to call _ensure_db first.  The sync connection is closed after
+    setup so aiosqlite can freely connect to the same file during tests.
+    """
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = _ensure_db()
-    conn.close()
-
     conn = sqlite3.connect(str(db_path))
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute(
@@ -78,17 +76,13 @@ def sample_db(db_path: Path) -> sqlite3.Connection:
     )
     conn.commit()
     conn.close()
-    return sqlite3.connect(str(db_path))
 
 
 def populated_db(db_path: Path) -> sqlite3.Connection:
     """Create a database with sample sessions and queue items."""
-    import sys
-    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-    from poker.persistence import _ensure_db
-
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = _ensure_db()
+    conn = sqlite3.connect(str(db_path))
+    conn.execute("PRAGMA journal_mode=WAL")
     conn.execute(
         "INSERT INTO sessions (project_id, ticket_id, ticket_role, acp_session_id, created_at, last_active_at) VALUES (?, ?, ?, ?, ?, ?)",
         ("PRI", "PRI-1", "planner", "session_abc", "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z"),

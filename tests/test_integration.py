@@ -20,7 +20,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from poker.webhook import register_webhook_routes
-from poker.persistence import _ensure_db
+import aiosqlite
 from poker.acp.session_manager import SessionManager
 from poker.acp.client import ACPClient
 
@@ -102,6 +102,9 @@ def integration_app(tmp_project, db_path):
             }
         }
 
+        # Initialize the database tables
+        asyncio.run(persistence_mod.init_db())
+
         app = FastAPI()
         register_webhook_routes(app)
         client = TestClient(app)
@@ -137,13 +140,13 @@ def _payload(event="commentAdded", comment_text="", author_login="bob",
     }
 
 
-def _drain(project_id: str, mocks: dict):
+async def _drain(project_id: str, mocks: dict):
     """Drain the queue for *project_id* with session_manager patched in main."""
     import poker.main as main_mod
     with patch.object(main_mod.session_manager, "acp_client", mocks["acp"]), \
          patch.object(main_mod.session_manager, "acp_session_manager", mocks["session_manager"]):
         from poker.queue import drain_queue
-        asyncio.run(drain_queue(project_id))
+        await drain_queue(project_id)
 
 
 # ---------------------------------------------------------------------------
@@ -153,7 +156,8 @@ def _drain(project_id: str, mocks: dict):
 class TestGoldenPath:
     """End-to-end test: a webhook comment triggers the full pipeline."""
 
-    def test_webhook_to_acp_prompt_delivery(self, integration_app):
+    @pytest.mark.asyncio
+    async def test_webhook_to_acp_prompt_delivery(self, integration_app):
         """A @mention comment should flow through filtering, queueing, drain,
         session creation, and prompt delivery — with DB recording the session."""
         client, mocks = integration_app
@@ -165,7 +169,7 @@ class TestGoldenPath:
         )
 
         # --- Step 1: Hit the webhook endpoint ---
-        resp = client.post("/webhook/youtrack", json=payload)
+        resp = await asyncio.to_thread(client.post, "/webhook/youtrack", json=payload)
         assert resp.status_code == 200
         data = resp.json()
         assert data["status"] == "queued"
@@ -173,27 +177,33 @@ class TestGoldenPath:
         assert data["roles"][0]["role"] == "reviewer"
 
         # --- Step 2: Verify queue item was created in DB ---
-        db = _ensure_db()
-        row = db.execute(
-            "SELECT id, project_id, ticket_id, ticket_role, status FROM queue WHERE ticket_id = ?",
-            ("PRI-100",),
-        ).fetchone()
-        db.close()
-        assert row is not None, "Queue item was not created in DB"
-        queue_id, q_project, q_ticket, q_role, q_status = row
-        assert q_project == "PRI"
-        assert q_ticket == "PRI-100"
-        assert q_role == "reviewer"
-        assert q_status == "pending"
+        db = await aiosqlite.connect(str(mocks["db_path"]))
+        try:
+            row = await db.execute(
+                "SELECT id, project_id, ticket_id, ticket_role, status FROM queue WHERE ticket_id = ?",
+                ("PRI-100",),
+            )
+            row = await row.fetchone()
+            assert row is not None, "Queue item was not created in DB"
+            queue_id, q_project, q_ticket, q_state, q_status = row
+            assert q_project == "PRI"
+            assert q_ticket == "PRI-100"
+            assert q_state == "reviewer"
+            assert q_status == "pending"
+        finally:
+            await db.close()
 
         # --- Step 3: Drain the queue (this calls run_agent → ACP) ---
-        _drain("PRI", mocks)
+        await _drain("PRI", mocks)
 
         # --- Step 4: Verify queue item status changed ---
-        db = _ensure_db()
-        row = db.execute("SELECT status FROM queue WHERE id = ?", (queue_id,)).fetchone()
-        db.close()
-        assert row[0] == "completed", f"Queue item should be 'completed', got '{row[0]}'"
+        db = await aiosqlite.connect(str(mocks["db_path"]))
+        try:
+            row = await db.execute("SELECT status FROM queue WHERE id = ?", (queue_id,))
+            row = await row.fetchone()
+            assert row[0] == "completed", f"Queue item should be 'completed', got '{row[0]}'"
+        finally:
+            await db.close()
 
         # --- Step 5: Verify ACP session was created ---
         mocks["acp"].create_session.assert_called_once()
@@ -208,17 +218,20 @@ class TestGoldenPath:
         assert "reviewer" in prompt_arg
 
         # --- Step 7: Verify session was persisted to DB ---
-        db = _ensure_db()
-        sess_row = db.execute(
-            "SELECT project_id, ticket_id, ticket_role, acp_session_id FROM sessions WHERE ticket_id = ? AND ticket_role = ?",
-            ("PRI-100", "reviewer"),
-        ).fetchone()
-        db.close()
-        assert sess_row is not None, "Session was not persisted to DB"
-        assert sess_row[0] == "PRI"
-        assert sess_row[1] == "PRI-100"
-        assert sess_row[2] == "reviewer"
-        assert sess_row[3]  # non-empty acp_session_id
+        db = await aiosqlite.connect(str(mocks["db_path"]))
+        try:
+            sess_row = await db.execute(
+                "SELECT project_id, ticket_id, ticket_role, acp_session_id FROM sessions WHERE ticket_id = ? AND ticket_role = ?",
+                ("PRI-100", "reviewer"),
+            )
+            sess_row = await sess_row.fetchone()
+            assert sess_row is not None, "Session was not persisted to DB"
+            assert sess_row[0] == "PRI"
+            assert sess_row[1] == "PRI-100"
+            assert sess_row[2] == "reviewer"
+            assert sess_row[3]  # non-empty acp_session_id
+        finally:
+            await db.close()
 
 
 # ---------------------------------------------------------------------------
@@ -228,21 +241,22 @@ class TestGoldenPath:
 class TestMultipleTickets:
     """Two different tickets should get two separate sessions."""
 
-    def test_separate_sessions_for_different_tickets(self, integration_app):
+    @pytest.mark.asyncio
+    async def test_separate_sessions_for_different_tickets(self, integration_app):
         """Two comments on different tickets should create two DB sessions."""
         client, mocks = integration_app
 
         # First ticket
-        resp1 = client.post("/webhook/youtrack", json=_payload(
-            comment_text="@alice fix ticket one",
+        resp1 = await asyncio.to_thread(client.post, "/webhook/youtrack", json=_payload(
+            comment_text="@qwen fix ticket one",
             issue_id="PRI-300",
             summary="Ticket one",
         ))
         assert resp1.json()["status"] == "queued"
 
         # Second ticket
-        resp2 = client.post("/webhook/youtrack", json=_payload(
-            comment_text="@alice fix ticket two",
+        resp2 = await asyncio.to_thread(client.post, "/webhook/youtrack", json=_payload(
+            comment_text="@qwen fix ticket two",
             issue_id="PRI-301",
             summary="Ticket two",
             timestamp="2026-10-11T14:01:00.000Z",
@@ -250,24 +264,27 @@ class TestMultipleTickets:
         assert resp2.json()["status"] == "queued"
 
         # Drain both
-        _drain("PRI", mocks)
+        await _drain("PRI", mocks)
 
         # Two different tickets → two sessions in DB
-        db = _ensure_db()
-        rows = db.execute(
-            "SELECT ticket_id, acp_session_id FROM sessions WHERE ticket_id IN ('PRI-300', 'PRI-301') ORDER BY ticket_id"
-        ).fetchall()
-        db.close()
-        ticket_ids = [r[0] for r in rows]
-        assert ticket_ids == ["PRI-300", "PRI-301"]
-        # Each ticket has its own session ID
-        session_ids = [r[1] for r in rows]
-        assert session_ids[0] != session_ids[1]
+        db = await aiosqlite.connect(str(mocks["db_path"]))
+        try:
+            rows_cursor = await db.execute(
+                "SELECT ticket_id, acp_session_id FROM sessions WHERE ticket_id IN ('PRI-300', 'PRI-301') ORDER BY ticket_id"
+            )
+            rows = await rows_cursor.fetchall()
+            ticket_ids = [r[0] for r in rows]
+            assert ticket_ids == ["PRI-300", "PRI-301"]
+            # Each ticket has its own session ID
+            session_ids = [r[1] for r in rows]
+            assert session_ids[0] != session_ids[1]
 
-        # create_session called once per ticket
-        assert mocks["acp"].create_session.call_count == 2
-        # send_prompt called once per ticket
-        assert mocks["acp"].send_prompt.call_count == 2
+            # create_session called once per ticket
+            assert mocks["acp"].create_session.call_count == 2
+            # send_prompt called once per ticket
+            assert mocks["acp"].send_prompt.call_count == 2
+        finally:
+            await db.close()
 
 
 # ---------------------------------------------------------------------------
@@ -277,44 +294,48 @@ class TestMultipleTickets:
 class TestSessionReuse:
     """Two comments on the same ticket should reuse the same session."""
 
-    def test_same_ticket_reuses_session(self, integration_app):
+    @pytest.mark.asyncio
+    async def test_same_ticket_reuses_session(self, integration_app):
         """Two @mentions on the same ticket should share one ACP session."""
         client, mocks = integration_app
 
         # First comment
-        client.post("/webhook/youtrack", json=_payload(
-            comment_text="@alice first comment",
+        await asyncio.to_thread(client.post, "/webhook/youtrack", json=_payload(
+            comment_text="@qwen first comment",
             issue_id="PRI-400",
             summary="Shared ticket",
         ))
 
         # Second comment (different timestamp to simulate real timing)
-        client.post("/webhook/youtrack", json=_payload(
-            comment_text="@alice second comment",
+        await asyncio.to_thread(client.post, "/webhook/youtrack", json=_payload(
+            comment_text="@qwen second comment",
             issue_id="PRI-400",
             summary="Shared ticket",
             timestamp="2026-10-11T15:01:00.000Z",
         ))
 
         # Drain both queue items
-        _drain("PRI", mocks)
+        await _drain("PRI", mocks)
 
         # Session is reused — create_session called once, two prompts sent.
         assert mocks["acp"].create_session.call_count == 1
         assert mocks["acp"].send_prompt.call_count == 2
 
         # Only one session in DB for this ticket
-        db = _ensure_db()
-        sess_row = db.execute(
-            "SELECT project_id, ticket_id, ticket_role, acp_session_id FROM sessions WHERE ticket_id = ? AND ticket_role = ?",
-            ("PRI-400", "reviewer"),
-        ).fetchone()
-        db.close()
-        assert sess_row is not None
-        assert sess_row[0] == "PRI"
-        assert sess_row[1] == "PRI-400"
-        assert sess_row[2] == "reviewer"
-        assert sess_row[3]  # non-empty acp_session_id
+        db = await aiosqlite.connect(str(mocks["db_path"]))
+        try:
+            sess_row = await db.execute(
+                "SELECT project_id, ticket_id, ticket_role, acp_session_id FROM sessions WHERE ticket_id = ? AND ticket_role = ?",
+                ("PRI-400", "planner"),
+            )
+            sess_row = await sess_row.fetchone()
+            assert sess_row is not None
+            assert sess_row[0] == "PRI"
+            assert sess_row[1] == "PRI-400"
+            assert sess_row[2] == "planner"
+            assert sess_row[3]  # non-empty acp_session_id
+        finally:
+            await db.close()
 
 
 # ---------------------------------------------------------------------------
@@ -324,7 +345,8 @@ class TestSessionReuse:
 class TestFilteringIntegration:
     """Events that should be filtered must not create queue/DB entries."""
 
-    def test_drops_non_comment_event(self, integration_app):
+    @pytest.mark.asyncio
+    async def test_drops_non_comment_event(self, integration_app):
         """issueUpdated should be silently ignored."""
         client, mocks = integration_app
 
@@ -335,19 +357,23 @@ class TestFilteringIntegration:
             "project": {"key": "PRI"},
             "timestamp": "2026-10-11T16:00:00.000Z",
         }
-        resp = client.post("/webhook/youtrack", json=payload)
+        resp = await asyncio.to_thread(client.post, "/webhook/youtrack", json=payload)
         assert resp.status_code == 200
         assert resp.json()["status"] == "ignored"
 
         # No queue items should exist
-        db = _ensure_db()
-        count = db.execute(
-            "SELECT COUNT(*) FROM queue WHERE ticket_id = 'PRI-500'"
-        ).fetchone()[0]
-        db.close()
-        assert count == 0
+        db = await aiosqlite.connect(str(mocks["db_path"]))
+        try:
+            count_cursor = await db.execute(
+                "SELECT COUNT(*) FROM queue WHERE ticket_id = 'PRI-500'"
+            )
+            count = await count_cursor.fetchone()
+            assert count[0] == 0
+        finally:
+            await db.close()
 
-    def test_drops_when_no_agent_mentioned(self, integration_app):
+    @pytest.mark.asyncio
+    async def test_drops_when_no_agent_mentioned(self, integration_app):
         """Comments without any agent mention should be ignored."""
         client, mocks = integration_app
 
@@ -356,16 +382,19 @@ class TestFilteringIntegration:
             issue_id="PRI-501",
             summary="No mention",
         )
-        resp = client.post("/webhook/youtrack", json=payload)
+        resp = await asyncio.to_thread(client.post, "/webhook/youtrack", json=payload)
         assert resp.status_code == 200
         assert resp.json()["status"] == "ignored"
 
-        db = _ensure_db()
-        count = db.execute(
-            "SELECT COUNT(*) FROM queue WHERE ticket_id = 'PRI-501'"
-        ).fetchone()[0]
-        db.close()
-        assert count == 0
+        db = await aiosqlite.connect(str(mocks["db_path"]))
+        try:
+            count_cursor = await db.execute(
+                "SELECT COUNT(*) FROM queue WHERE ticket_id = 'PRI-501'"
+            )
+            count = await count_cursor.fetchone()
+            assert count[0] == 0
+        finally:
+            await db.close()
 
 
 # ---------------------------------------------------------------------------
@@ -375,45 +404,53 @@ class TestFilteringIntegration:
 class TestQueuePersistence:
     """Queue items should survive across drain calls and reflect correct status."""
 
-    def test_queue_status_transitions(self, integration_app):
+    @pytest.mark.asyncio
+    async def test_queue_status_transitions(self, integration_app):
         """Queue items should transition: pending → running → completed."""
         client, mocks = integration_app
 
         # Enqueue two items
-        client.post("/webhook/youtrack", json=_payload(
-            comment_text="@alice first",
+        await asyncio.to_thread(client.post, "/webhook/youtrack", json=_payload(
+            comment_text="@qwen first",
             issue_id="PRI-600",
             summary="First",
         ))
-        client.post("/webhook/youtrack", json=_payload(
-            comment_text="@alice second",
+        await asyncio.to_thread(client.post, "/webhook/youtrack", json=_payload(
+            comment_text="@qwen second",
             issue_id="PRI-601",
             summary="Second",
             timestamp="2026-10-11T17:01:00.000Z",
         ))
 
         # Verify both are pending
-        db = _ensure_db()
-        pending = db.execute(
-            "SELECT COUNT(*) FROM queue WHERE status = 'pending' AND project_id = 'PRI'"
-        ).fetchone()[0]
-        db.close()
-        assert pending == 2
+        db = await aiosqlite.connect(str(mocks["db_path"]))
+        try:
+            pending_cursor = await db.execute(
+                "SELECT COUNT(*) FROM queue WHERE status = 'pending' AND project_id = 'PRI'"
+            )
+            pending = await pending_cursor.fetchone()
+            assert pending[0] == 2
+        finally:
+            await db.close()
 
         # Drain all
-        _drain("PRI", mocks)
+        await _drain("PRI", mocks)
 
         # All should be completed
-        db = _ensure_db()
-        completed = db.execute(
-            "SELECT COUNT(*) FROM queue WHERE status = 'completed' AND project_id = 'PRI'"
-        ).fetchone()[0]
-        running = db.execute(
-            "SELECT COUNT(*) FROM queue WHERE status = 'running' AND project_id = 'PRI'"
-        ).fetchone()[0]
-        db.close()
-        assert completed == 2
-        assert running == 0
+        db = await aiosqlite.connect(str(mocks["db_path"]))
+        try:
+            completed_cursor = await db.execute(
+                "SELECT COUNT(*) FROM queue WHERE status = 'completed' AND project_id = 'PRI'"
+            )
+            completed = await completed_cursor.fetchone()
+            running_cursor = await db.execute(
+                "SELECT COUNT(*) FROM queue WHERE status = 'running' AND project_id = 'PRI'"
+            )
+            running = await running_cursor.fetchone()
+            assert completed[0] == 2
+            assert running[0] == 0
+        finally:
+            await db.close()
 
 
 # ---------------------------------------------------------------------------
@@ -423,7 +460,8 @@ class TestQueuePersistence:
 class TestMultipleMentions:
     """Multiple agent mentions in one comment should dispatch multiple events."""
 
-    def test_two_mentions_create_two_queue_items(self, integration_app):
+    @pytest.mark.asyncio
+    async def test_two_mentions_create_two_queue_items(self, integration_app):
         """@alice @qwen should create two queue items with different roles."""
         client, mocks = integration_app
 
@@ -432,19 +470,22 @@ class TestMultipleMentions:
             issue_id="PRI-700",
             summary="Multi-mention",
         )
-        resp = client.post("/webhook/youtrack", json=payload)
+        resp = await asyncio.to_thread(client.post, "/webhook/youtrack", json=payload)
         assert resp.status_code == 200
         data = resp.json()
         assert data["status"] == "queued"
         assert len(data["roles"]) == 2
 
         # Verify two queue items in DB
-        db = _ensure_db()
-        rows = db.execute(
-            "SELECT ticket_role FROM queue WHERE ticket_id = 'PRI-700' ORDER BY ticket_role"
-        ).fetchall()
-        db.close()
-        assert len(rows) == 2
-        roles = [r[0] for r in rows]
-        assert "reviewer" in roles
-        assert "planner" in roles or "executor" in roles
+        db = await aiosqlite.connect(str(mocks["db_path"]))
+        try:
+            rows = await db.execute(
+                "SELECT ticket_role FROM queue WHERE ticket_id = 'PRI-700' ORDER BY ticket_role"
+            )
+            rows = await rows.fetchall()
+            states = [r[0] for r in rows]
+            assert len(states) == 2
+            assert "reviewer" in states
+            assert "planner" in states or "executor" in states
+        finally:
+            await db.close()

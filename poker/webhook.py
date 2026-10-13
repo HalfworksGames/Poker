@@ -104,7 +104,7 @@ async def handle_youtrack_webhook(request: Request):
                 skills=skills,
                 role_name=role_name,
             )
-            queue_id = enqueue_event(project_id, issue_id, prompt, "pending", ticket_role=role_name)
+            queue_id = await enqueue_event(project_id, issue_id, role_name, prompt, "pending")
             print(f"[QUEUE] Enqueued event {queue_id} for {issue_id} (project={project_id}, role={role_name})")
             queued_roles.append({"role": role_name, "queue_id": queue_id})
 

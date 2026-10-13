@@ -3,8 +3,9 @@
 import asyncio
 
 from .persistence import (
-    _db_lock,
-    _ensure_db,
+    dequeue_next_event,
+    get_active_projects,
+    reset_running_items,
     update_queue_status,
 )
 from .locks import _get_lock_manager
@@ -29,34 +30,10 @@ async def drain_queue(project_id: str) -> None:
     try:
         async with lock:
             # Reset any 'running' items (from crash) to 'pending' before draining.
-            with _db_lock:
-                conn = _ensure_db()
-                try:
-                    conn.execute(
-                        "UPDATE queue SET status = 'pending' WHERE status = 'running' AND project_id = ?",
-                        (project_id,),
-                    )
-                    conn.commit()
-                finally:
-                    conn.close()
+            await reset_running_items(project_id)
 
             while True:
-                row = None
-                with _db_lock:
-                    conn = _ensure_db()
-                    try:
-                        row = conn.execute(
-                            "SELECT id, project_id, ticket_id, ticket_role, prompt FROM queue WHERE project_id = ? AND status = 'pending' ORDER BY id ASC LIMIT 1",
-                            (project_id,),
-                        ).fetchone()
-                        if row:
-                            conn.execute(
-                                "UPDATE queue SET status = 'running' WHERE id = ?",
-                                (row[0],),
-                            )
-                            conn.commit()
-                    finally:
-                        conn.close()
+                row = await dequeue_next_event(project_id)
                 if row is None:
                     break
                 queue_id, evt_project_id, ticket_id, ticket_role, prompt = row
@@ -69,10 +46,10 @@ async def drain_queue(project_id: str) -> None:
                         project_id,
                         ticket_role,
                     )
-                    update_queue_status(queue_id, "completed")
+                    await update_queue_status(queue_id, "completed")
                     print(f"[QUEUE] Completed queue item {queue_id} for {ticket_id}")
                 except Exception:
-                    update_queue_status(queue_id, "failed")
+                    await update_queue_status(queue_id, "failed")
                     import traceback
                     traceback.print_exc()
                     print(f"[QUEUE] Failed queue item {queue_id} for {ticket_id} — continuing to next")
@@ -90,12 +67,7 @@ async def recover_pending_queue() -> None:
     the server was shut down.
     """
     print("[QUEUE] Recovering pending queue items from previous run…")
-    with _db_lock:
-        conn = _ensure_db()
-        rows = conn.execute(
-            "SELECT DISTINCT project_id FROM queue WHERE status IN ('pending', 'running')"
-        ).fetchall()
-    project_ids = [r[0] for r in rows]
+    project_ids = await get_active_projects()
     if not project_ids:
         print("[QUEUE] No pending items to recover.")
         return
