@@ -63,7 +63,14 @@ async def run_agent(
     module-level globals.
     """
     if acp_client is None or acp_session_manager is None:
-        acp_client, acp_session_manager = get_acp_from_app_state()
+        try:
+            acp_client, acp_session_manager = get_acp_from_app_state()
+        except RuntimeError:
+            # Outside lifespan context (e.g. startup recovery) — fall back
+            # to module-level globals set by init_acp().
+            from .acp import session_manager as _acp_sm
+            acp_client = acp_client or _acp_sm.acp_client
+            acp_session_manager = acp_session_manager or _acp_sm.acp_session_manager
 
     if not acp_client or not acp_session_manager:
         raise RuntimeError("ACP client not initialised — call init_acp() first")
