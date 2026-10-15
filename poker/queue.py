@@ -1,7 +1,6 @@
 """Queue worker management for processing pending events."""
 
 import asyncio
-import contextvars
 from typing import TYPE_CHECKING
 
 from .logging_config import get_logger
@@ -19,12 +18,6 @@ if TYPE_CHECKING:
 
 logger = get_logger("poker.queue")
 
-# Context variable to carry ACP dependencies from start_queue_worker → drain_queue.
-_acp_deps_ctx: contextvars.ContextVar[tuple["ACPClient", "SessionManager"]] = (
-    contextvars.ContextVar("_acp_deps_ctx", default=None)
-)
-
-
 # Tracks which projects currently have an active queue-worker loop.
 _queue_workers: dict[str, asyncio.Task] = {}
 _worker_spawn_lock: asyncio.Lock | None = None  # guards _queue_workers mutations; lazily initialized
@@ -38,15 +31,6 @@ async def _get_worker_spawn_lock() -> asyncio.Lock:
     return _worker_spawn_lock
 
 
-def _get_acp_deps() -> tuple["ACPClient", "SessionManager"] | None:
-    """Resolve ACP dependencies from the context variable.
-
-    Returns *None* when called outside a request context (e.g. recovery at
-    startup).  Callers should fall back to module-level globals in that case.
-    """
-    return _acp_deps_ctx.get()
-
-
 async def drain_queue(
     project_id: str,
     acp_client: "ACPClient | None" = None,
@@ -58,18 +42,11 @@ async def drain_queue(
     runs the agent, and updates the queue status before moving to the next.
 
     *acp_client* and *acp_session_manager* are optional dependency-injection
-    parameters.  When not provided, dependencies are resolved from the context
-    variable (set by ``start_queue_worker``) or fall back to module-level
-    globals.
+    parameters.  When not provided, ``run_agent`` falls back to the
+    application state / module-level globals.
     """
     # Late import to avoid circular dependency with main.py
     from .main import run_agent
-
-    # Resolve ACP dependencies: explicit params → context → globals (fallback).
-    if acp_client is None or acp_session_manager is None:
-        resolved = _get_acp_deps()
-        if resolved is not None:
-            acp_client, acp_session_manager = resolved
 
     lock = await _get_lock_manager().get_lock(project_id)
     logger.info("Starting drain loop for project '%s'", project_id)
@@ -134,22 +111,15 @@ async def start_queue_worker(
     — the existing loop will pick up new items on its next dequeue check.
 
     Accepts optional *acp_client* and *acp_session_manager* for dependency
-    injection.  The dependencies are stored in a context variable so that
-    ``drain_queue`` (running in a background task) can resolve them.
+    injection.  The dependencies are passed explicitly to ``drain_queue``
+    (running in a background task).
     """
-    # Store ACP deps in context so drain_queue can resolve them.
-    if acp_client is not None and acp_session_manager is not None:
-        token = _acp_deps_ctx.set((acp_client, acp_session_manager))
-    else:
-        token = None
-
     async with await _get_worker_spawn_lock():
         if project_id in _queue_workers:
             logger.info("Worker already running for project '%s'", project_id)
             return
-        task = asyncio.create_task(drain_queue(project_id))
+        task = asyncio.create_task(
+            drain_queue(project_id, acp_client=acp_client, acp_session_manager=acp_session_manager)
+        )
         _queue_workers[project_id] = task
         logger.info("Started queue worker task for project '%s' (task=%s)", project_id, task.get_name())
-        # Restore previous context value (best-effort).
-        if token is not None:
-            _acp_deps_ctx.reset(token)
