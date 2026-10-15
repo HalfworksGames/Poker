@@ -29,7 +29,7 @@ WEBHOOK_SECRET_HEADER = "X-Webhook-Secret"
 
 def _verify_webhook_secret(secret: str) -> bool:
     """Verify a secret token against the configured webhook secret using constant-time comparison."""
-    config_secret = load_config().get("webhook", {}).get("secret", "")
+    config_secret = get_config().get("webhook", {}).get("secret", "")
     if not config_secret:
         logger.warning("Webhook secret not configured — skipping authentication")
         return True

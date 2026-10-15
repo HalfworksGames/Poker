@@ -69,7 +69,7 @@ async def init_db() -> None:
         pass
 
 
-async def get_or_create_session(project_id: str, ticket_id: str, state: str, acp_session_id: str) -> str:
+async def get_or_create_session(project_id: str, ticket_id: str, role: str, acp_session_id: str) -> str:
     """Persist (or update) a session's last-active timestamp and return its ID.
 
     Uses INSERT OR IGNORE + UPDATE to preserve created_at and acp_session_id
@@ -92,42 +92,42 @@ async def get_or_create_session(project_id: str, ticket_id: str, state: str, acp
             await conn.commit()
             cur = await conn.execute(
                 "SELECT acp_session_id FROM sessions WHERE project_id = ? AND ticket_id = ? AND ticket_role = ?",
-                (project_id, ticket_id, state),
+                (project_id, ticket_id, role),
             )
             row = await cur.fetchone()
         except Exception:
-            logger.exception("Failed to persist session for %s (%s/%s)", ticket_id, project_id, state)
+            logger.exception("Failed to persist session for %s (%s/%s)", ticket_id, project_id, role)
             row = None
     return row[0] if row else acp_session_id
 
 
-async def get_existing_session(project_id: str, ticket_id: str, state: str) -> str | None:
+async def get_existing_session(project_id: str, ticket_id: str, role: str) -> str | None:
     """Return the persisted *acp_session_id* for the tuple, or *None*."""
     async with _ensure_db() as conn:
         try:
             cur = await conn.execute(
                 "SELECT acp_session_id FROM sessions WHERE project_id = ? AND ticket_id = ? AND ticket_role = ?",
-                (project_id, ticket_id, state),
+                (project_id, ticket_id, role),
             )
             row = await cur.fetchone()
             return row[0] if row else None
         except Exception:
-            logger.exception("Failed to look up existing session for %s (%s/%s)", ticket_id, project_id, state)
+            logger.exception("Failed to look up existing session for %s (%s/%s)", ticket_id, project_id, role)
             return None
 
 
-async def update_session_active(project_id: str, ticket_id: str, state: str, acp_session_id: str) -> None:
+async def update_session_active(project_id: str, ticket_id: str, role: str, acp_session_id: str) -> None:
     """Update the last_active_at timestamp for a session."""
     ts = _now_iso()
     async with _ensure_db() as conn:
         try:
             await conn.execute(
                 "UPDATE sessions SET last_active_at = ? WHERE project_id = ? AND ticket_id = ? AND ticket_role = ?",
-                (ts, project_id, ticket_id, state),
+                (ts, project_id, ticket_id, role),
             )
             await conn.commit()
         except Exception:
-            logger.exception("Failed to update session active for %s (%s/%s)", ticket_id, project_id, state)
+            logger.exception("Failed to update session active for %s (%s/%s)", ticket_id, project_id, role)
 
 
 async def enqueue_event(project_id: str, ticket_id: str, ticket_role: str, prompt: str, status: str = "pending") -> int:

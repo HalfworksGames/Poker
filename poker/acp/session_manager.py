@@ -37,12 +37,12 @@ class SessionManager:
     # -- public API ---------------------------------------------------------
 
     async def get_or_create_acp_session(
-        self, project_id: str, ticket_id: str, state: str, client: ACPClient,
+        self, project_id: str, ticket_id: str, role: str, client: ACPClient,
     ) -> str:
         """Return an existing *acp_session_id* or create a new one for the tuple."""
         async with self._session_lock:
             # Check in-memory first (fast path during active runs).
-            existing = await get_existing_session(project_id, ticket_id, state)
+            existing = await get_existing_session(project_id, ticket_id, role)
             if existing and existing in self.active_sessions:
                 return existing
             if existing:
@@ -56,10 +56,10 @@ class SessionManager:
             acp_id = await client.create_session(project_id=project_id)
             try:
                 await get_or_create_session(
-                    project_id, ticket_id, state, acp_id,
+                    project_id, ticket_id, role, acp_id,
                 )
             except Exception:
-                logger.exception("Failed to persist session %s for %s (%s/%s)", acp_id, ticket_id, project_id, state)
+                logger.exception("Failed to persist session %s for %s (%s/%s)", acp_id, ticket_id, project_id, role)
             return acp_id
 
     def get_active_client(self, acp_session_id: str) -> ACPClient | None:
@@ -74,9 +74,9 @@ class SessionManager:
         """Mark a session as no longer running an agent turn."""
         self.active_sessions.pop(acp_session_id, None)
 
-    async def is_session_active(self, project_id: str, ticket_id: str, state: str) -> bool:
+    async def is_session_active(self, project_id: str, ticket_id: str, role: str) -> bool:
         """Check whether a ticket has an active ACP session right now."""
-        row = await get_existing_session(project_id, ticket_id, state)
+        row = await get_existing_session(project_id, ticket_id, role)
         if not row:
             return False
         return row in self.active_sessions

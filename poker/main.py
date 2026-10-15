@@ -83,9 +83,7 @@ async def run_agent(
         await client.send_prompt(prompt)
     finally:
         await update_session_active(project_id, ticket_id, role, acp_session_id)
-        # Only unregister if this session wasn't replaced by a newer one.
-        if acp_session_id == original_session_id:
-            acp_session_manager.unregister_active(acp_session_id)
+        acp_session_manager.unregister_active(acp_session_id)
     logger.info("Agent finished for %s (session %s)", ticket_id, acp_session_id)
 
 

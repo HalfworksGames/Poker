@@ -167,7 +167,7 @@ class TestSessionCRUD:
             assert count == 1
 
             # Original acp_session_id must be preserved
-            stored = p.get_existing_session("PRI", "PRI-400", "planner")
+            stored = await p.get_existing_session("PRI", "PRI-400", "planner")
             assert stored == "sess_1"
         finally:
             p.DB_PATH = original

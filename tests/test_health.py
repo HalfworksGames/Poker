@@ -68,7 +68,8 @@ class TestReadyEndpoint:
 
     def test_ready_returns_200_when_all_ok(self):
         """When all checks pass, readiness should be 200."""
-        with patch("poker.health._check_acp_health", return_value={"status": "ok"}):
+        with patch("poker.health._check_acp_health", return_value={"status": "ok"}), \
+             patch("poker.health._check_sqlite_health", return_value={"status": "ok"}):
             app = _make_app()
             client = _make_client(app)
             resp = client.get("/ready")

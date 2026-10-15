@@ -21,9 +21,10 @@ def _uptime_seconds() -> float:
 def _check_sqlite_health() -> dict:
     """Verify the SQLite database is accessible."""
     try:
-        from .persistence import _ensure_db
+        from .persistence import DB_PATH
 
-        conn = _ensure_db()
+        DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(DB_PATH))
         conn.execute("SELECT 1")
         conn.close()
         return {"status": "ok"}
@@ -50,10 +51,9 @@ def _check_acp_health() -> dict:
 
 def _check_youtrack_health() -> dict:
     """Verify YouTrack connectivity (lightweight — does not fetch issues)."""
-    from .config import load_config
-    from .youtrack import fetch_issue_state
+    from .config import get_config
 
-    config = load_config()
+    config = get_config()
     yt_config = config.get("youtrack", {})
     base_url = yt_config.get("base_url")
     token = yt_config.get("token")

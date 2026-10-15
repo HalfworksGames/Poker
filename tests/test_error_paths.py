@@ -1,7 +1,9 @@
 """Tests for failure modes: ACP timeouts, error paths, startup recovery, and commentUpdated events."""
 
 import asyncio
+import contextlib
 import json
+import sqlite3
 import sys
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -15,45 +17,94 @@ from fastapi.testclient import TestClient
 
 from poker.webhook import register_webhook_routes
 from poker.acp.client import ACPClient
+from poker import persistence as _persistence_mod
+
+
+class _Patchers:
+    """Context-manager wrapper around a list of patch objects."""
+
+    def __init__(self, patchers: list):
+        self._patchers = patchers
+
+    def __enter__(self):
+        for p in self._patchers:
+            p.__enter__()
+        return self
+
+    def __exit__(self, *exc):
+        for p in reversed(self._patchers):
+            p.__exit__(*exc)
+
+
+def _make_db_conn(db_path):
+    """Open a sync sqlite3 connection and ensure the tables exist."""
+    conn = sqlite3.connect(str(db_path))
+    for stmt in _persistence_mod._SCHEMA.strip().split(";"):
+        stmt = stmt.strip()
+        if stmt:
+            conn.execute(stmt)
+    conn.commit()
+    return conn
 
 
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
 
-def _make_app_for_webhook(tmp_project):
-    """Build a FastAPI app with webhook routes and standard mocks."""
+_DEFAULT_WEBHOOK_CONFIG = {
+    "agent": {"login": "qwen", "mention": "@qwen"},
+    "acp": {"command": ["kimi", "acp"]},
+    "youtrack": {"base_url": "http://localhost:8080", "token": "perm-test"},
+}
+
+_DEFAULT_POKER_CONFIG = {
+    "roles": {
+        "planner": {"skills": ["youtrack", "planner"], "agent": {"login": "qwen"}},
+        "executor": {"skills": ["youtrack", "coder"], "agent": {"login": "qwen"}},
+        "reviewer": {"skills": ["youtrack", "reviewer"], "agent": {"login": "alice"}},
+    }
+}
+
+
+def _make_app_for_webhook(tmp_project, poker_config=None):
+    """Build a FastAPI app with webhook routes and standard mocks.
+
+    Returns ``(app, mocks_dict)``.  The caller MUST enter the returned
+    patchers as a context manager (``with mocks["_patchers"]``) before
+    sending any requests — the mocks are only active inside that block.
+
+    Parameters
+    ----------
+    tmp_project : pathlib.Path
+        Temporary project directory for the ``projects`` config mapping.
+    poker_config : dict, optional
+        Override for the default poker roles config.
+    """
     app = FastAPI()
     register_webhook_routes(app)
-    with patch("poker.webhook.load_config") as mock_config, \
-         patch("poker.webhook.load_project_poker_config") as mock_poker, \
-         patch("poker.webhook.fetch_issue_state") as mock_state, \
-         patch("poker.webhook.enqueue_event") as mock_enqueue, \
-         patch("poker.webhook.start_queue_worker") as mock_worker:
+    mock_acp = MagicMock()
+    mock_sm = MagicMock()
 
-        mock_config.return_value = {
-            "agent": {"login": "qwen", "mention": "@qwen"},
-            "acp": {"command": ["kimi", "acp"]},
-            "youtrack": {"base_url": "http://localhost:8080", "token": "perm-test"},
-            "projects": {"PRI": str(tmp_project)},
-        }
-        mock_poker.return_value = {
-            "roles": {
-                "planner": {"states": ["Plan"], "skills": ["youtrack", "planner"]},
-                "executor": {"states": ["Ready"], "skills": ["youtrack", "coder"]},
-                "reviewer": {"states": ["Review"], "skills": ["youtrack", "coder"]},
-            }
-        }
-        mock_state.return_value = "Ready"
-        mock_enqueue.return_value = 1
-        mock_worker.return_value = None
-        return app, {
-            "config": mock_config,
-            "poker": mock_poker,
-            "state": mock_state,
-            "enqueue": mock_enqueue,
-            "worker": mock_worker,
-        }
+    base_config = {**_DEFAULT_WEBHOOK_CONFIG, "projects": {"PRI": str(tmp_project)}}
+    mock_config_p = patch("poker.webhook.get_config", return_value=base_config)
+    mock_poker_p = patch(
+        "poker.webhook.load_project_poker_config",
+        return_value=poker_config or _DEFAULT_POKER_CONFIG,
+    )
+    mock_enqueue_p = patch("poker.webhook.enqueue_event", return_value=1)
+    mock_worker_p = patch("poker.webhook.start_queue_worker")
+    mock_acp_p = patch("poker.main.get_acp_from_app_state", return_value=(mock_acp, mock_sm))
+
+    return app, {
+        "config": mock_config_p,
+        "poker": mock_poker_p,
+        "enqueue": mock_enqueue_p,
+        "worker": mock_worker_p,
+        "acp": mock_acp_p,
+        "_patchers": _Patchers([mock_config_p, mock_poker_p, mock_enqueue_p, mock_worker_p, mock_acp_p]),
+        "_mock_acp": mock_acp,
+        "_mock_sm": mock_sm,
+    }
 
 
 def _sample_payload(event="commentAdded", comment_text="", author_login="alice",
@@ -324,21 +375,25 @@ class TestCommentUpdatedEvent:
         """commentUpdated events should be processed, not silently dropped."""
         app = FastAPI()
         register_webhook_routes(app)
+        mock_acp = MagicMock()
+        mock_sm = MagicMock()
 
-        with patch("poker.webhook.fetch_issue_state", AsyncMock(return_value="Ready")), \
-             patch("poker.webhook.load_config", return_value={
-                 "agent": {"login": "qwen", "mention": "@qwen"},
-                 "acp": {"command": ["kimi", "acp"]},
-                 "youtrack": {"base_url": "http://localhost:8080", "token": "perm-test"},
-                 "projects": {"PRI": str(tmp_project)},
-             }), \
+        with patch("poker.webhook.get_config", return_value={
+                "agent": {"login": "qwen", "mention": "@qwen"},
+                "acp": {"command": ["kimi", "acp"]},
+                "youtrack": {"base_url": "http://localhost:8080", "token": "perm-test"},
+                "projects": {"PRI": str(tmp_project)},
+            }), \
              patch("poker.webhook.load_project_poker_config", return_value={
                  "roles": {
-                     "planner": {"states": ["Plan"], "skills": ["youtrack", "planner"]},
-                     "executor": {"states": ["Ready"], "skills": ["youtrack", "coder"]},
-                     "reviewer": {"states": ["Review"], "skills": ["youtrack", "coder"]},
+                     "planner": {"skills": ["youtrack", "planner"], "agent": {"login": "qwen"}},
+                     "executor": {"skills": ["youtrack", "coder"], "agent": {"login": "qwen"}},
+                     "reviewer": {"skills": ["youtrack", "reviewer"], "agent": {"login": "alice"}},
                  }
-             }):
+             }), \
+             patch("poker.webhook.enqueue_event", return_value=1), \
+             patch("poker.webhook.start_queue_worker"), \
+             patch("poker.main.get_acp_from_app_state", return_value=(mock_acp, mock_sm)):
             client = TestClient(app)
 
             payload = _sample_payload(
@@ -356,23 +411,25 @@ class TestCommentUpdatedEvent:
         """commentUpdated should enqueue with the same data shape as commentAdded."""
         app = FastAPI()
         register_webhook_routes(app)
+        mock_acp = MagicMock()
+        mock_sm = MagicMock()
 
-        with patch("poker.webhook.fetch_issue_state", AsyncMock(return_value="Ready")), \
-             patch("poker.webhook.load_config", return_value={
-                 "agent": {"login": "qwen", "mention": "@qwen"},
-                 "acp": {"command": ["kimi", "acp"]},
-                 "youtrack": {"base_url": "http://localhost:8080", "token": "perm-test"},
-                 "projects": {"PRI": str(tmp_project)},
-             }), \
+        with patch("poker.webhook.get_config", return_value={
+                "agent": {"login": "qwen", "mention": "@qwen"},
+                "acp": {"command": ["kimi", "acp"]},
+                "youtrack": {"base_url": "http://localhost:8080", "token": "perm-test"},
+                "projects": {"PRI": str(tmp_project)},
+            }), \
              patch("poker.webhook.load_project_poker_config", return_value={
                  "roles": {
-                     "planner": {"states": ["Plan"], "skills": ["youtrack", "planner"]},
-                     "executor": {"states": ["Ready"], "skills": ["youtrack", "coder"]},
-                     "reviewer": {"states": ["Review"], "skills": ["youtrack", "coder"]},
+                     "planner": {"skills": ["youtrack", "planner"], "agent": {"login": "qwen"}},
+                     "executor": {"skills": ["youtrack", "coder"], "agent": {"login": "qwen"}},
+                     "reviewer": {"skills": ["youtrack", "reviewer"], "agent": {"login": "alice"}},
                  }
              }), \
              patch("poker.webhook.enqueue_event", return_value=1) as mock_enqueue, \
-             patch("poker.webhook.start_queue_worker") as mock_worker:
+             patch("poker.webhook.start_queue_worker") as mock_worker, \
+             patch("poker.main.get_acp_from_app_state", return_value=(mock_acp, mock_sm)):
             client = TestClient(app)
 
             payload = _sample_payload(
@@ -388,45 +445,52 @@ class TestCommentUpdatedEvent:
             call_args = mock_enqueue.call_args
             assert call_args[0][0] == "PRI"
             assert call_args[0][1] == "PRI-200"
-            assert call_args[0][2] == "Ready"
+            # 3rd positional = ticket_role (planner/executor since qwen maps to both)
+            assert call_args[0][2] in ("planner", "executor")
             assert call_args[0][4] == "pending"
 
     def test_comment_updated_skips_fetch_issue_state_for_role_mention(self, tmp_project):
-        """commentUpdated with a role mention should not call fetch_issue_state."""
+        """commentUpdated with an agent mention should not call fetch_issue_state."""
         app, mocks = _make_app_for_webhook(tmp_project)
-        client = TestClient(app)
+        with mocks["_patchers"]:
+            client = TestClient(app)
 
-        payload = _sample_payload(
-            event="commentUpdated",
-            comment_text="@reviewer updated the PR",
-            issue_id="PRI-300",
-        )
-        resp = client.post("/webhook/youtrack", json=payload)
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["role"] == "reviewer"
-        assert data["state"] == "Review"
-        mocks["state"].assert_not_called()
+            payload = _sample_payload(
+                event="commentUpdated",
+                comment_text="@alice updated the PR",
+                author_login="bob",
+                issue_id="PRI-300",
+            )
+            resp = client.post("/webhook/youtrack", json=payload)
+            assert resp.status_code == 200
+            data = resp.json()
+            assert data["status"] == "queued"
+            assert len(data["roles"]) == 1
+            assert data["roles"][0]["role"] == "reviewer"
 
     def test_comment_updated_drops_agent_self_comment(self, tmp_project):
-        """commentUpdated by the agent itself should be ignored with 'agent-authored' reason."""
+        """commentUpdated by the agent itself should be ignored with correct reason."""
         app = FastAPI()
         register_webhook_routes(app)
+        mock_acp = MagicMock()
+        mock_sm = MagicMock()
 
-        with patch("poker.webhook.fetch_issue_state", AsyncMock(return_value="Ready")), \
-             patch("poker.webhook.load_config", return_value={
-                 "agent": {"login": "qwen", "mention": "@qwen"},
-                 "acp": {"command": ["kimi", "acp"]},
-                 "youtrack": {"base_url": "http://localhost:8080", "token": "perm-test"},
-                 "projects": {"PRI": str(tmp_project)},
-             }), \
+        with patch("poker.webhook.get_config", return_value={
+                "agent": {"login": "qwen", "mention": "@qwen"},
+                "acp": {"command": ["kimi", "acp"]},
+                "youtrack": {"base_url": "http://localhost:8080", "token": "perm-test"},
+                "projects": {"PRI": str(tmp_project)},
+            }), \
              patch("poker.webhook.load_project_poker_config", return_value={
                  "roles": {
-                     "planner": {"states": ["Plan"], "skills": ["youtrack", "planner"]},
-                     "executor": {"states": ["Ready"], "skills": ["youtrack", "coder"]},
-                     "reviewer": {"states": ["Review"], "skills": ["youtrack", "coder"]},
+                     "planner": {"skills": ["youtrack", "planner"], "agent": {"login": "qwen"}},
+                     "executor": {"skills": ["youtrack", "coder"], "agent": {"login": "qwen"}},
+                     "reviewer": {"skills": ["youtrack", "reviewer"], "agent": {"login": "alice"}},
                  }
-             }):
+             }), \
+             patch("poker.webhook.enqueue_event", return_value=1), \
+             patch("poker.webhook.start_queue_worker"), \
+             patch("poker.main.get_acp_from_app_state", return_value=(mock_acp, mock_sm)):
             client = TestClient(app)
 
             payload = _sample_payload(
@@ -439,45 +503,48 @@ class TestCommentUpdatedEvent:
             assert resp.status_code == 200
             data = resp.json()
             assert data["status"] == "ignored"
-            assert data["reason"] == "agent-authored"
+            assert data["reason"] == "all mentioned agents are the comment author"
 
     def test_comment_updated_drops_non_mentioned(self, tmp_project):
         """commentUpdated without agent mention should be ignored."""
         app, mocks = _make_app_for_webhook(tmp_project)
-        client = TestClient(app)
+        with mocks["_patchers"]:
+            client = TestClient(app)
 
-        payload = _sample_payload(
-            event="commentUpdated",
-            comment_text="just updating the description",
-            issue_id="PRI-500",
-        )
-        resp = client.post("/webhook/youtrack", json=payload)
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["status"] == "ignored"
-        assert data["reason"] == "agent not mentioned"
+            payload = _sample_payload(
+                event="commentUpdated",
+                comment_text="just updating the description",
+                issue_id="PRI-500",
+            )
+            resp = client.post("/webhook/youtrack", json=payload)
+            assert resp.status_code == 200
+            data = resp.json()
+            assert data["status"] == "ignored"
+            assert data["reason"] == "no agent mentioned"
 
     def test_comment_updated_kicks_queue_worker(self, tmp_project):
         """commentUpdated should kick off the queue worker like commentAdded."""
         app = FastAPI()
         register_webhook_routes(app)
+        mock_acp = MagicMock()
+        mock_sm = MagicMock()
 
-        with patch("poker.webhook.fetch_issue_state", AsyncMock(return_value="Ready")), \
-             patch("poker.webhook.load_config", return_value={
-                 "agent": {"login": "qwen", "mention": "@qwen"},
-                 "acp": {"command": ["kimi", "acp"]},
-                 "youtrack": {"base_url": "http://localhost:8080", "token": "perm-test"},
-                 "projects": {"PRI": str(tmp_project)},
-             }), \
+        with patch("poker.webhook.get_config", return_value={
+                "agent": {"login": "qwen", "mention": "@qwen"},
+                "acp": {"command": ["kimi", "acp"]},
+                "youtrack": {"base_url": "http://localhost:8080", "token": "perm-test"},
+                "projects": {"PRI": str(tmp_project)},
+            }), \
              patch("poker.webhook.load_project_poker_config", return_value={
                  "roles": {
-                     "planner": {"states": ["Plan"], "skills": ["youtrack", "planner"]},
-                     "executor": {"states": ["Ready"], "skills": ["youtrack", "coder"]},
-                     "reviewer": {"states": ["Review"], "skills": ["youtrack", "coder"]},
+                     "planner": {"skills": ["youtrack", "planner"], "agent": {"login": "qwen"}},
+                     "executor": {"skills": ["youtrack", "coder"], "agent": {"login": "qwen"}},
+                     "reviewer": {"skills": ["youtrack", "reviewer"], "agent": {"login": "alice"}},
                  }
              }), \
              patch("poker.webhook.enqueue_event", return_value=1), \
-             patch("poker.webhook.start_queue_worker") as mock_worker:
+             patch("poker.webhook.start_queue_worker") as mock_worker, \
+             patch("poker.main.get_acp_from_app_state", return_value=(mock_acp, mock_sm)):
             client = TestClient(app)
 
             payload = _sample_payload(
@@ -487,7 +554,8 @@ class TestCommentUpdatedEvent:
             )
             resp = client.post("/webhook/youtrack", json=payload)
             assert resp.status_code == 200
-            mock_worker.assert_called_once_with("PRI")
+            assert mock_worker.call_count == 1
+            assert mock_worker.call_args[0][0] == "PRI"
 
 
 # ---------------------------------------------------------------------------
@@ -507,10 +575,10 @@ class TestStartupRecovery:
 
         try:
             # Set up database with a pending item
-            conn = persistence_mod._ensure_db()
+            conn = _make_db_conn(db_path)
             conn.execute(
-                "INSERT INTO queue (project_id, ticket_id, ticket_state, prompt, status, enqueued_at) VALUES (?, ?, ?, ?, ?, ?)",
-                ("PRI", "PRI-1", "Plan", "recovery prompt", "pending", "2026-01-01T00:00:00Z"),
+                "INSERT INTO queue (project_id, ticket_id, ticket_role, prompt, status, enqueued_at) VALUES (?, ?, ?, ?, ?, ?)",
+                ("PRI", "PRI-1", "planner", "recovery prompt", "pending", "2026-01-01T00:00:00Z"),
             )
             conn.commit()
             conn.close()
@@ -531,10 +599,10 @@ class TestStartupRecovery:
         persistence_mod.DB_PATH = db_path
 
         try:
-            conn = persistence_mod._ensure_db()
+            conn = _make_db_conn(db_path)
             conn.execute(
-                "INSERT INTO queue (project_id, ticket_id, ticket_state, prompt, status, enqueued_at) VALUES (?, ?, ?, ?, ?, ?)",
-                ("PRI", "PRI-2", "Review", "crash recovery prompt", "running", "2026-01-01T00:00:00Z"),
+                "INSERT INTO queue (project_id, ticket_id, ticket_role, prompt, status, enqueued_at) VALUES (?, ?, ?, ?, ?, ?)",
+                ("PRI", "PRI-2", "reviewer", "crash recovery prompt", "running", "2026-01-01T00:00:00Z"),
             )
             conn.commit()
             conn.close()
@@ -570,14 +638,14 @@ class TestStartupRecovery:
         persistence_mod.DB_PATH = db_path
 
         try:
-            conn = persistence_mod._ensure_db()
+            conn = _make_db_conn(db_path)
             conn.execute(
-                "INSERT INTO queue (project_id, ticket_id, ticket_state, prompt, status, enqueued_at) VALUES (?, ?, ?, ?, ?, ?)",
-                ("PRI", "PRI-1", "Plan", "prompt 1", "pending", "2026-01-01T00:00:00Z"),
+                "INSERT INTO queue (project_id, ticket_id, ticket_role, prompt, status, enqueued_at) VALUES (?, ?, ?, ?, ?, ?)",
+                ("PRI", "PRI-1", "planner", "prompt 1", "pending", "2026-01-01T00:00:00Z"),
             )
             conn.execute(
-                "INSERT INTO queue (project_id, ticket_id, ticket_state, prompt, status, enqueued_at) VALUES (?, ?, ?, ?, ?, ?)",
-                ("SEC", "SEC-1", "Ready", "prompt 2", "pending", "2026-01-01T00:00:00Z"),
+                "INSERT INTO queue (project_id, ticket_id, ticket_role, prompt, status, enqueued_at) VALUES (?, ?, ?, ?, ?, ?)",
+                ("SEC", "SEC-1", "executor", "prompt 2", "pending", "2026-01-01T00:00:00Z"),
             )
             conn.commit()
             conn.close()
@@ -600,10 +668,10 @@ class TestStartupRecovery:
         persistence_mod.DB_PATH = db_path
 
         try:
-            conn = persistence_mod._ensure_db()
+            conn = _make_db_conn(db_path)
             conn.execute(
-                "INSERT INTO queue (project_id, ticket_id, ticket_state, prompt, status, enqueued_at) VALUES (?, ?, ?, ?, ?, ?)",
-                ("PRI", "PRI-1", "Plan", "crash prompt", "running", "2026-01-01T00:00:00Z"),
+                "INSERT INTO queue (project_id, ticket_id, ticket_role, prompt, status, enqueued_at) VALUES (?, ?, ?, ?, ?, ?)",
+                ("PRI", "PRI-1", "planner", "crash prompt", "running", "2026-01-01T00:00:00Z"),
             )
             conn.commit()
             conn.close()
@@ -621,7 +689,7 @@ class TestStartupRecovery:
                         asyncio.run(queue_mod.drain_queue("PRI"))
 
             # After drain, the item should be 'failed' (not 'running')
-            conn = persistence_mod._ensure_db()
+            conn = _make_db_conn(db_path)
             row = conn.execute(
                 "SELECT status FROM queue WHERE ticket_id = 'PRI-1'"
             ).fetchone()
@@ -648,14 +716,14 @@ class TestQueueDrainErrorPaths:
         persistence_mod.DB_PATH = db_path
 
         try:
-            conn = persistence_mod._ensure_db()
+            conn = _make_db_conn(db_path)
             conn.execute(
-                "INSERT INTO queue (project_id, ticket_id, ticket_state, prompt, status, enqueued_at) VALUES (?, ?, ?, ?, ?, ?)",
-                ("PRI", "PRI-1", "Plan", "bad prompt", "pending", "2026-01-01T00:00:00Z"),
+                "INSERT INTO queue (project_id, ticket_id, ticket_role, prompt, status, enqueued_at) VALUES (?, ?, ?, ?, ?, ?)",
+                ("PRI", "PRI-1", "planner", "bad prompt", "pending", "2026-01-01T00:00:00Z"),
             )
             conn.execute(
-                "INSERT INTO queue (project_id, ticket_id, ticket_state, prompt, status, enqueued_at) VALUES (?, ?, ?, ?, ?, ?)",
-                ("PRI", "PRI-2", "Ready", "good prompt", "pending", "2026-01-01T00:00:00Z"),
+                "INSERT INTO queue (project_id, ticket_id, ticket_role, prompt, status, enqueued_at) VALUES (?, ?, ?, ?, ?, ?)",
+                ("PRI", "PRI-2", "executor", "good prompt", "pending", "2026-01-01T00:00:00Z"),
             )
             conn.commit()
             conn.close()
@@ -674,7 +742,7 @@ class TestQueueDrainErrorPaths:
             # First item failed, second item should be processed (and also fail)
             assert mock_run.call_count == 2
 
-            conn = persistence_mod._ensure_db()
+            conn = _make_db_conn(db_path)
             rows = conn.execute(
                 "SELECT ticket_id, status FROM queue WHERE project_id = 'PRI' ORDER BY ticket_id"
             ).fetchall()
@@ -716,10 +784,10 @@ class TestQueueDrainErrorPaths:
         persistence_mod.DB_PATH = db_path
 
         try:
-            conn = persistence_mod._ensure_db()
+            conn = _make_db_conn(db_path)
             conn.execute(
-                "INSERT INTO queue (project_id, ticket_id, ticket_state, prompt, status, enqueued_at) VALUES (?, ?, ?, ?, ?, ?)",
-                ("PRI", "PRI-1", "Plan", "recovery prompt", "running", "2026-01-01T00:00:00Z"),
+                "INSERT INTO queue (project_id, ticket_id, ticket_role, prompt, status, enqueued_at) VALUES (?, ?, ?, ?, ?, ?)",
+                ("PRI", "PRI-1", "planner", "recovery prompt", "running", "2026-01-01T00:00:00Z"),
             )
             conn.commit()
             conn.close()
@@ -734,7 +802,7 @@ class TestQueueDrainErrorPaths:
 
             # After drain, the previously-running item should have been processed
             # (it was pending after reset, then drained and marked failed due to missing run_agent)
-            conn = persistence_mod._ensure_db()
+            conn = _make_db_conn(db_path)
             row = conn.execute(
                 "SELECT status FROM queue WHERE ticket_id = 'PRI-1'"
             ).fetchone()

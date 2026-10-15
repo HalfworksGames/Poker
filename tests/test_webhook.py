@@ -50,16 +50,20 @@ def _sample_payload(event="commentAdded", comment_text="", author_login="bob",
 def client(tmp_project):
     """FastAPI TestClient with config pointing to tmp_project."""
     app = _make_app()
+    mock_acp = MagicMock()
+    mock_sm = MagicMock()
     # Patch config to use tmp_project path
     with patch("poker.config.load_config") as mock_config, \
          patch("poker.webhook.load_project_poker_config") as mock_poker, \
          patch("poker.webhook.enqueue_event") as mock_enqueue, \
-         patch("poker.webhook.start_queue_worker") as mock_worker:
+         patch("poker.webhook.start_queue_worker") as mock_worker, \
+         patch("poker.main.get_acp_from_app_state", return_value=(mock_acp, mock_sm)):
 
         mock_config.return_value = {
             "acp": {"command": ["kimi", "acp"]},
             "youtrack": {"base_url": "http://localhost:8080", "token": "perm-test"},
             "webhook": {"secret": "test-webhook-secret"},
+            "agent": {"login": "qwen", "mention": "@qwen"},
             "projects": {"PRI": str(tmp_project)},
         }
         mock_poker.return_value = {
@@ -264,7 +268,8 @@ class TestEnqueueAndPrompt:
         resp = c.post("/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: WEBHOOK_SECRET})
 
         assert resp.status_code == 200
-        mocks["worker"].assert_called_once_with("PRI")
+        assert mocks["worker"].call_count == 1
+        assert mocks["worker"].call_args[0][0] == "PRI"
 
 
 # -- Edge cases --------------------------------------------------------------
