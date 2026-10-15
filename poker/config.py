@@ -3,6 +3,10 @@ import json
 import os
 from pathlib import Path
 
+from .logging_config import get_logger
+
+logger = get_logger("poker.config")
+
 
 CONFIG_PATH = Path("config.json")
 
@@ -33,7 +37,7 @@ def _load_json_file(project_path: str, filename: str) -> dict | None:
         with open(config_file, "r") as f:
             return json.load(f)
     except Exception as e:
-        print(f"[ERROR] Failed to load {filename} from '{project_path}': {e}")
+        logger.error("Failed to load %s from '%s': %s", filename, project_path, e)
         return None
 
 
@@ -65,6 +69,6 @@ def load_project_poker_config(project_path: str) -> dict | None:
     from .roles import validate_agent_roles
     agent_map = validate_agent_roles(merged)
     if not agent_map and merged.get("roles"):
-        print(f"[ERROR] Agent role validation failed for '{project_path}' — rejecting config")
+        logger.error("Agent role validation failed for '%s' — rejecting config", project_path)
         return None
     return merged

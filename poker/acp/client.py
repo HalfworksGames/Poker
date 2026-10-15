@@ -3,6 +3,9 @@ import json
 import subprocess
 
 from ..config import get_config
+from ..logging_config import get_logger
+
+logger = get_logger("acp.client")
 
 
 class ACPClient:
@@ -176,9 +179,7 @@ class ACPClient:
                 {"sessionId": self._acp_session_id, "modeId": "auto"},
             )
         except Exception:
-            print("[WARN] session/set_mode failed — permission prompts may occur")
-            import traceback
-            traceback.print_exc()
+            logger.warning("session/set_mode failed — permission prompts may occur")
 
         return self._acp_session_id  # type: ignore[return-value]
 
@@ -192,7 +193,7 @@ class ACPClient:
         try:
             await self._request("session/set_mode", {"sessionId": self._acp_session_id, "modeId": mode_id})
         except Exception:
-            print("[WARN] session/set_mode failed — permission prompts may occur")
+            logger.warning("session/set_mode failed — permission prompts may occur")
 
     async def send_prompt(self, prompt: str) -> None:
         """Send a prompt to the current session and wait for the agent to finish."""

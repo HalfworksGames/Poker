@@ -87,7 +87,8 @@ def integration_app(tmp_project, db_path):
          patch.object(sm_mod, "acp_session_manager", real_sm), \
          patch("poker.config.load_config") as mock_config, \
          patch.object(webhook_mod, "load_project_poker_config") as mock_poker, \
-         patch.object(webhook_mod, "start_queue_worker") as mock_worker:
+         patch.object(webhook_mod, "start_queue_worker") as mock_worker, \
+         patch("poker.main.get_acp_from_app_state", return_value=(real_acp, real_sm)):
 
         mock_config.return_value = {
             "acp": {"command": ["kimi", "acp"]},
@@ -140,13 +141,10 @@ def _payload(event="commentAdded", comment_text="", author_login="bob",
     }
 
 
-async def _drain(project_id: str, mocks: dict):
-    """Drain the queue for *project_id* with session_manager patched in main."""
-    import poker.main as main_mod
-    with patch.object(main_mod.session_manager, "acp_client", mocks["acp"]), \
-         patch.object(main_mod.session_manager, "acp_session_manager", mocks["session_manager"]):
-        from poker.queue import drain_queue
-        await drain_queue(project_id)
+async def _drain(project_id: str, acp, session_manager):
+    """Drain the queue for *project_id* with ACP dependencies injected."""
+    from poker.queue import drain_queue
+    await drain_queue(project_id, acp_client=acp, acp_session_manager=session_manager)
 
 
 # ---------------------------------------------------------------------------
@@ -194,7 +192,7 @@ class TestGoldenPath:
             await db.close()
 
         # --- Step 3: Drain the queue (this calls run_agent → ACP) ---
-        await _drain("PRI", mocks)
+        await _drain("PRI", mocks["acp"], mocks["session_manager"])
 
         # --- Step 4: Verify queue item status changed ---
         db = await aiosqlite.connect(str(mocks["db_path"]))
@@ -264,7 +262,7 @@ class TestMultipleTickets:
         assert resp2.json()["status"] == "queued"
 
         # Drain both
-        await _drain("PRI", mocks)
+        await _drain("PRI", mocks["acp"], mocks["session_manager"])
 
         # Two different tickets → two sessions in DB
         db = await aiosqlite.connect(str(mocks["db_path"]))
@@ -315,7 +313,7 @@ class TestSessionReuse:
         ))
 
         # Drain both queue items
-        await _drain("PRI", mocks)
+        await _drain("PRI", mocks["acp"], mocks["session_manager"])
 
         # Session is reused — create_session called twice (once to create,
         # once to load the existing session), two prompts sent.
@@ -435,7 +433,7 @@ class TestQueuePersistence:
             await db.close()
 
         # Drain all
-        await _drain("PRI", mocks)
+        await _drain("PRI", mocks["acp"], mocks["session_manager"])
 
         # All should be completed
         db = await aiosqlite.connect(str(mocks["db_path"]))

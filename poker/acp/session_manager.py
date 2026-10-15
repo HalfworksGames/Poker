@@ -8,6 +8,9 @@ from ..persistence import (
 )
 from ..config import get_config
 from ..persistence import DB_PATH
+from ..logging_config import get_logger
+
+logger = get_logger("acp.session_manager")
 
 
 # ---------------------------------------------------------------------------
@@ -56,9 +59,7 @@ class SessionManager:
                     project_id, ticket_id, state, acp_id,
                 )
             except Exception:
-                import traceback
-                print(f"[ERROR] Failed to persist session {acp_id} for {ticket_id} ({project_id}/{state}:")
-                traceback.print_exc()
+                logger.exception("Failed to persist session %s for %s (%s/%s)", acp_id, ticket_id, project_id, state)
             return acp_id
 
     def get_active_client(self, acp_session_id: str) -> ACPClient | None:
@@ -89,4 +90,4 @@ async def init_acp() -> None:
     acp_client = ACPClient(command)
     acp_session_manager = SessionManager(DB_PATH)
     await acp_client.initialize()
-    print("[ACP] Client initialised and handshake complete.")
+    logger.info("Client initialised and handshake complete.")

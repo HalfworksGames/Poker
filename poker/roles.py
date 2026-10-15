@@ -1,5 +1,9 @@
 import re
 
+from .logging_config import get_logger
+
+logger = get_logger("poker.roles")
+
 
 def validate_agent_roles(poker_config: dict) -> dict[str, tuple[str, list[str]]]:
     """Validate that each agent login maps to exactly one role.
@@ -24,7 +28,7 @@ def validate_agent_roles(poker_config: dict) -> dict[str, tuple[str, list[str]]]
         login_lower = login.lower()
         if login_lower in agent_to_role:
             prev_role = agent_to_role[login_lower][0]
-            print(f"[ERROR] Agent '{login}' is assigned to both '{prev_role}' and '{role_name}' — duplicate agent login rejected")
+            logger.error("Agent '%s' is assigned to both '%s' and '%s' — duplicate agent login rejected", login, prev_role, role_name)
             return {}  # reject entire config
         skills = role_data.get("skills", [])
         agent_to_role[login_lower] = (role_name, skills)

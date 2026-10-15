@@ -4,6 +4,10 @@ from pathlib import Path
 from datetime import datetime, timezone
 from typing import Literal
 
+from .logging_config import get_logger
+
+logger = get_logger("persistence")
+
 # ---------------------------------------------------------------------------
 # SQLite Persistence Layer (~/.cache/poker/poker.db)
 # ---------------------------------------------------------------------------
@@ -92,9 +96,7 @@ async def get_or_create_session(project_id: str, ticket_id: str, state: str, acp
             )
             row = await cur.fetchone()
         except Exception:
-            import traceback
-            print(f"[ERROR] Failed to persist session for {ticket_id} ({project_id}/{state}:")
-            traceback.print_exc()
+            logger.exception("Failed to persist session for %s (%s/%s)", ticket_id, project_id, state)
             row = None
     return row[0] if row else acp_session_id
 
@@ -110,9 +112,7 @@ async def get_existing_session(project_id: str, ticket_id: str, state: str) -> s
             row = await cur.fetchone()
             return row[0] if row else None
         except Exception:
-            import traceback
-            print(f"[ERROR] Failed to look up existing session for {ticket_id} ({project_id}/{state}:")
-            traceback.print_exc()
+            logger.exception("Failed to look up existing session for %s (%s/%s)", ticket_id, project_id, state)
             return None
 
 
@@ -127,9 +127,7 @@ async def update_session_active(project_id: str, ticket_id: str, state: str, acp
             )
             await conn.commit()
         except Exception:
-            import traceback
-            print(f"[ERROR] Failed to update session active for {ticket_id} ({project_id}/{state}:")
-            traceback.print_exc()
+            logger.exception("Failed to update session active for %s (%s/%s)", ticket_id, project_id, state)
 
 
 async def enqueue_event(project_id: str, ticket_id: str, ticket_role: str, prompt: str, status: str = "pending") -> int:
@@ -144,9 +142,7 @@ async def enqueue_event(project_id: str, ticket_id: str, ticket_role: str, promp
             await conn.commit()
             return cursor.lastrowid
         except Exception:
-            import traceback
-            print(f"[ERROR] Failed to enqueue event for {ticket_id} ({project_id}):")
-            traceback.print_exc()
+            logger.exception("Failed to enqueue event for %s (%s)", ticket_id, project_id)
             return -1
 
 
@@ -170,9 +166,7 @@ async def dequeue_next_event(project_id: str) -> tuple | None:
                 )
                 await conn.commit()
         except Exception:
-            import traceback
-            print(f"[ERROR] Failed to dequeue event for project {project_id}:")
-            traceback.print_exc()
+            logger.exception("Failed to dequeue event for project %s", project_id)
     if row:
         return (row[0], row[1], row[2], row[3], row[4])
     return None
@@ -185,9 +179,7 @@ async def update_queue_status(queue_id: int, status: Literal["pending", "running
             await conn.execute("UPDATE queue SET status = ? WHERE id = ?", (status, queue_id))
             await conn.commit()
         except Exception:
-            import traceback
-            print(f"[ERROR] Failed to update queue status for item {queue_id} to '{status}':")
-            traceback.print_exc()
+            logger.exception("Failed to update queue status for item %s to '%s'", queue_id, status)
 
 
 async def get_pending_count(project_id: str) -> int:
@@ -214,9 +206,7 @@ async def reset_running_items(project_id: str) -> None:
             )
             await conn.commit()
         except Exception:
-            import traceback
-            print(f"[ERROR] Failed to reset running items for project {project_id}:")
-            traceback.print_exc()
+            logger.exception("Failed to reset running items for project %s", project_id)
 
 
 async def get_active_projects() -> list[str]:
@@ -229,7 +219,5 @@ async def get_active_projects() -> list[str]:
             rows = await cur.fetchall()
             return [r[0] for r in rows]
         except Exception:
-            import traceback
-            print("[ERROR] Failed to get active projects:")
-            traceback.print_exc()
+            logger.exception("Failed to get active projects")
             return []
