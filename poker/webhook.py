@@ -23,6 +23,7 @@ if TYPE_CHECKING:
 
 logger = get_logger("poker.webhook")
 
+_secret_warning_logged = False
 
 COMMENT_EVENTS = {"commentAdded", "commentUpdated"}
 WEBHOOK_SECRET_HEADER = "X-Webhook-Secret"
@@ -32,7 +33,10 @@ def _verify_webhook_secret(secret: str) -> bool:
     """Verify a secret token against the configured webhook secret using constant-time comparison."""
     config_secret = get_config().get("webhook", {}).get("secret", "")
     if not config_secret:
-        logger.warning("Webhook secret not configured — skipping authentication")
+        global _secret_warning_logged
+        if not _secret_warning_logged:
+            _secret_warning_logged = True
+            logger.warning("Webhook secret not configured — skipping authentication")
         return True
     return hmac.compare_digest(secret, config_secret)
 
