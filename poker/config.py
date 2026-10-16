@@ -68,7 +68,7 @@ def load_project_poker_config(project_path: str) -> dict | None:
     # Validate: each agent login must map to exactly one role
     from .roles import validate_agent_roles
     agent_map = validate_agent_roles(merged)
-    if not agent_map and merged.get("roles"):
+    if agent_map is None and merged.get("roles"):
         logger.error("Agent role validation failed for '%s' — rejecting config", project_path)
         return None
     return merged

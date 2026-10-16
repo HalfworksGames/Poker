@@ -5,13 +5,14 @@ from .logging_config import get_logger
 logger = get_logger("poker.roles")
 
 
-def validate_agent_roles(poker_config: dict) -> dict[str, tuple[str, list[str]]]:
+def validate_agent_roles(poker_config: dict) -> dict[str, tuple[str, list[str]]] | None:
     """Validate that each agent login maps to exactly one role.
 
     Roles are dispatched by agent mention, not ticket state.
 
-    Returns a mapping of {agent_login_lower: (role_name, skills)} on success.
-    Logs a warning and returns an empty dict if any agent login is duplicated.
+    Returns a mapping of {agent_login_lower: (role_name, skills)} on success,
+    ``None`` if any agent login is duplicated (reject the entire config),
+    or an empty dict when no roles are defined.
     """
     if not poker_config:
         return {}
@@ -29,7 +30,7 @@ def validate_agent_roles(poker_config: dict) -> dict[str, tuple[str, list[str]]]
         if login_lower in agent_to_role:
             prev_role = agent_to_role[login_lower][0]
             logger.error("Agent '%s' is assigned to both '%s' and '%s' — duplicate agent login rejected", login, prev_role, role_name)
-            return {}  # reject entire config
+            return None  # reject entire config
         skills = role_data.get("skills", [])
         agent_to_role[login_lower] = (role_name, skills)
     return agent_to_role

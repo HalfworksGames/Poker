@@ -45,7 +45,7 @@ class TestValidateAgentRoles:
             }
         }
         result = validate_agent_roles(config)
-        assert result == {}
+        assert result is None
 
     def test_empty_config_returns_empty(self):
         result = validate_agent_roles({})
@@ -63,7 +63,7 @@ class TestValidateAgentRoles:
             }
         }
         result = validate_agent_roles(config)
-        assert result == {}  # Qwen and qwen are duplicates
+        assert result is None  # Qwen and qwen are duplicates
 
     def test_role_without_agent_login_skipped(self):
         config = {
