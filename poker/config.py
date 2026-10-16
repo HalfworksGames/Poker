@@ -20,10 +20,21 @@ def load_config() -> dict:
 
 
 def get_config() -> dict:
-    """Return the application config, loading it once and caching the result.
+    """Return the application config.
 
-    This is the single entry point for config access — all modules should
-    call ``get_config()`` instead of invoking ``load_config()`` directly.
+    This is the **stable API surface** for config access — all modules
+    should call ``get_config()`` instead of invoking ``load_config()``
+    directly, which may change or be removed in future versions.
+
+    The config is loaded once and cached indefinitely via ``lru_cache``.
+    Subsequent calls return the cached value without re-reading the file,
+    so on-disk changes will not be reflected until the process is restarted
+    or the cache is cleared with ``load_config.cache_clear()``.
+
+    Returns an empty dict when the config file does not exist or when
+    parsing fails (the underlying ``load_config()`` swallows JSONDecodeError
+    and returns ``{}``). Callers should treat an empty result as "no config
+    configured" rather than an error.
     """
     return load_config()
 
