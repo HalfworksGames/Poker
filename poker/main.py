@@ -9,7 +9,7 @@ from fastapi import Depends, FastAPI
 from .acp import init_acp, session_manager
 from .logging_config import get_logger, setup_logging
 from .health import register_health_routes
-from .persistence import init_db, update_session_active
+from .persistence import close_db, init_db, update_session_active
 from .queue import recover_pending_queue
 from .webhook import register_webhook_routes
 
@@ -109,6 +109,7 @@ async def lifespan(_app: FastAPI):
     logger.info("Shutting down — all queue workers will finish current events.")
     if session_manager.acp_client:
         await session_manager.acp_client.close()
+    await close_db()
 
 
 app.router.lifespan_context = lifespan
