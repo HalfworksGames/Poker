@@ -48,10 +48,7 @@ async def _ensure_db():
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     conn = aiosqlite.connect(str(DB_PATH))
     await conn  # warm up: start thread, connect to DB
-    for stmt in _SCHEMA.strip().split(";"):
-        stmt = stmt.strip()
-        if stmt:
-            await conn.execute(stmt)
+    await conn.executescript(_SCHEMA)
     await conn.commit()
     try:
         yield conn
