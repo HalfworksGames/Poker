@@ -114,3 +114,28 @@ class TestResolveAgentRole:
     def test_empty_login_returns_none(self):
         result = resolve_agent_role(_poker_config(), "")
         assert result is None
+
+    def test_resolves_string_format_agent_config(self):
+        """Regression: string-format agent values must not raise AttributeError.
+
+        When the config uses ``"agent": "qwen"`` instead of
+        ``"agent": {"login": "qwen"}``, ``resolve_agent_role`` should
+        still return the correct role tuple.
+        """
+        config = {
+            "roles": {
+                "planner": {"skills": ["youtrack"], "agent": "qwen"},
+                "reviewer": {"skills": ["youtrack"], "agent": {"login": "alice"}},
+            }
+        }
+        result = resolve_agent_role(config, "qwen")
+        assert result is not None
+        assert result[0] == "planner"
+        assert result[1] == "qwen"
+        assert result[2] == ["youtrack"]
+
+        result = resolve_agent_role(config, "alice")
+        assert result is not None
+        assert result[0] == "reviewer"
+        assert result[1] == "alice"
+        assert result[2] == ["youtrack"]

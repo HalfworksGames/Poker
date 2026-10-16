@@ -46,11 +46,8 @@ def resolve_agent_role(poker_config: dict, agent_login: str) -> tuple[str, str, 
     roles = poker_config.get("roles", {})
     for role_name, role_data in roles.items():
         agent = role_data.get("agent", {})
-        if isinstance(agent, dict):
-            role_agent_login = agent.get("login", "").lower()
-        else:
-            role_agent_login = str(agent or "").lower()
-        if role_agent_login == agent_login.lower():
+        role_login = agent.get("login", "").lower() if isinstance(agent, dict) else str(agent or "").lower()
+        if role_login == agent_login.lower():
             skills = role_data.get("skills", [])
-            return (role_name, agent.get("login", ""), skills)
+            return (role_name, role_login, skills)
     return None
