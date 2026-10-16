@@ -1,5 +1,4 @@
 import aiosqlite
-from contextlib import asynccontextmanager
 from pathlib import Path
 from datetime import datetime, timezone
 from typing import Literal
@@ -40,22 +39,33 @@ CREATE TABLE IF NOT EXISTS queue (
 """
 
 
-@asynccontextmanager
-async def _ensure_db():
-    """Create the database file and tables if they don't exist, then yield a connection.
+# Module-level connection — created once, reused for the lifespan.
+_db_conn: aiosqlite.Connection | None = None
+_db_path: Path | None = None
+
+
+async def _ensure_db() -> aiosqlite.Connection:
+    """Return the shared connection, creating and warming it up on first call.
 
     The connection is warmed up internally so aiosqlite's internal thread is
-    started exactly once.  Callers use ``async with _ensure_db() as conn:``.
+    started exactly once.  If *DB_PATH* changes (e.g. in tests), the old
+    connection is discarded and a fresh one is created for the new path.
     """
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    conn = aiosqlite.connect(str(DB_PATH))
-    await conn  # warm up: start thread, connect to DB
-    await conn.executescript(_SCHEMA)
-    await conn.commit()
-    try:
-        yield conn
-    finally:
-        await conn.close()
+    global _db_conn, _db_path
+    if _db_conn is None or _db_path != DB_PATH:
+        # Discard old connection if path changed
+        if _db_conn is not None:
+            try:
+                await _db_conn.close()
+            except Exception:
+                pass
+        _db_path = DB_PATH
+        DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+        _db_conn = aiosqlite.connect(str(DB_PATH))
+        await _db_conn  # warm up: start thread, connect to DB
+        await _db_conn.executescript(_SCHEMA)
+        await _db_conn.commit()
+    return _db_conn
 
 
 def _now_iso() -> str:
@@ -63,9 +73,23 @@ def _now_iso() -> str:
 
 
 async def init_db() -> None:
-    """Ensure the database file and tables exist. Safe to call multiple times."""
-    async with _ensure_db() as conn:
-        pass
+    """Ensure the database file and tables exist. Safe to call multiple times.
+
+    Creates a module-level connection that is reused for all subsequent
+    database operations.
+    """
+    await _ensure_db()
+
+
+async def close_db() -> None:
+    """Close the shared connection.  Safe to call multiple times."""
+    global _db_conn
+    if _db_conn is not None:
+        try:
+            await _db_conn.close()
+        except Exception:
+            pass
+        _db_conn = None
 
 
 async def get_or_create_session(project_id: str, ticket_id: str, role: str, acp_session_id: str) -> str:
@@ -77,72 +101,72 @@ async def get_or_create_session(project_id: str, ticket_id: str, role: str, acp_
     """
     ts = _now_iso()
     row = None
-    async with _ensure_db() as conn:
-        try:
-            await conn.execute(
-                "INSERT OR IGNORE INTO sessions (project_id, ticket_id, ticket_role, acp_session_id, created_at, last_active_at) VALUES (?, ?, ?, ?, ?, ?)",
-                (project_id, ticket_id, role, acp_session_id, ts, ts),
-            )
+    conn = await _ensure_db()
+    try:
+        await conn.execute(
+            "INSERT OR IGNORE INTO sessions (project_id, ticket_id, ticket_role, acp_session_id, created_at, last_active_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (project_id, ticket_id, role, acp_session_id, ts, ts),
+        )
 
-            await conn.execute(
-                "UPDATE sessions SET last_active_at = ? WHERE project_id = ? AND ticket_id = ? AND ticket_role = ?",
-                (ts, project_id, ticket_id, role),
-            )
-            await conn.commit()
-            cur = await conn.execute(
-                "SELECT acp_session_id FROM sessions WHERE project_id = ? AND ticket_id = ? AND ticket_role = ?",
-                (project_id, ticket_id, role),
-            )
-            row = await cur.fetchone()
-        except Exception:
-            logger.exception("Failed to persist session for %s (%s/%s)", ticket_id, project_id, role)
-            row = None
+        await conn.execute(
+            "UPDATE sessions SET last_active_at = ? WHERE project_id = ? AND ticket_id = ? AND ticket_role = ?",
+            (ts, project_id, ticket_id, role),
+        )
+        await conn.commit()
+        cur = await conn.execute(
+            "SELECT acp_session_id FROM sessions WHERE project_id = ? AND ticket_id = ? AND ticket_role = ?",
+            (project_id, ticket_id, role),
+        )
+        row = await cur.fetchone()
+    except Exception:
+        logger.exception("Failed to persist session for %s (%s/%s)", ticket_id, project_id, role)
+        row = None
     return row[0] if row else acp_session_id
 
 
 async def get_existing_session(project_id: str, ticket_id: str, role: str) -> str | None:
     """Return the persisted *acp_session_id* for the tuple, or *None*."""
-    async with _ensure_db() as conn:
-        try:
-            cur = await conn.execute(
-                "SELECT acp_session_id FROM sessions WHERE project_id = ? AND ticket_id = ? AND ticket_role = ?",
-                (project_id, ticket_id, role),
-            )
-            row = await cur.fetchone()
-            return row[0] if row else None
-        except Exception:
-            logger.exception("Failed to look up existing session for %s (%s/%s)", ticket_id, project_id, role)
-            return None
+    conn = await _ensure_db()
+    try:
+        cur = await conn.execute(
+            "SELECT acp_session_id FROM sessions WHERE project_id = ? AND ticket_id = ? AND ticket_role = ?",
+            (project_id, ticket_id, role),
+        )
+        row = await cur.fetchone()
+        return row[0] if row else None
+    except Exception:
+        logger.exception("Failed to look up existing session for %s (%s/%s)", ticket_id, project_id, role)
+        return None
 
 
 async def update_session_active(project_id: str, ticket_id: str, role: str, acp_session_id: str) -> None:
     """Update the last_active_at timestamp for a session."""
     ts = _now_iso()
-    async with _ensure_db() as conn:
-        try:
-            await conn.execute(
-                "UPDATE sessions SET last_active_at = ? WHERE project_id = ? AND ticket_id = ? AND ticket_role = ?",
-                (ts, project_id, ticket_id, role),
-            )
-            await conn.commit()
-        except Exception:
-            logger.exception("Failed to update session active for %s (%s/%s)", ticket_id, project_id, role)
+    conn = await _ensure_db()
+    try:
+        await conn.execute(
+            "UPDATE sessions SET last_active_at = ? WHERE project_id = ? AND ticket_id = ? AND ticket_role = ?",
+            (ts, project_id, ticket_id, role),
+        )
+        await conn.commit()
+    except Exception:
+        logger.exception("Failed to update session active for %s (%s/%s)", ticket_id, project_id, role)
 
 
 async def enqueue_event(project_id: str, ticket_id: str, ticket_role: str, prompt: str, status: str = "pending") -> int:
     """Insert an event into the queue. Returns the queue item id."""
     ts = _now_iso()
-    async with _ensure_db() as conn:
-        try:
-            cursor = await conn.execute(
-                "INSERT INTO queue (project_id, ticket_id, ticket_role, prompt, status, enqueued_at) VALUES (?, ?, ?, ?, ?, ?)",
-                (project_id, ticket_id, ticket_role, prompt, status, ts),
-            )
-            await conn.commit()
-            return cursor.lastrowid
-        except Exception:
-            logger.exception("Failed to enqueue event for %s (%s)", ticket_id, project_id)
-            return -1
+    conn = await _ensure_db()
+    try:
+        cursor = await conn.execute(
+            "INSERT INTO queue (project_id, ticket_id, ticket_role, prompt, status, enqueued_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (project_id, ticket_id, ticket_role, prompt, status, ts),
+        )
+        await conn.commit()
+        return cursor.lastrowid
+    except Exception:
+        logger.exception("Failed to enqueue event for %s (%s)", ticket_id, project_id)
+        return -1
 
 
 async def dequeue_next_event(project_id: str) -> tuple | None:
@@ -151,21 +175,21 @@ async def dequeue_next_event(project_id: str) -> tuple | None:
     Returns (id, project_id, ticket_id, ticket_role, prompt) or None if queue is empty.
     """
     row = None
-    async with _ensure_db() as conn:
-        try:
-            cur = await conn.execute(
-                "SELECT id, project_id, ticket_id, ticket_role, prompt FROM queue WHERE project_id = ? AND status = 'pending' ORDER BY id ASC LIMIT 1",
-                (project_id,),
+    conn = await _ensure_db()
+    try:
+        cur = await conn.execute(
+            "SELECT id, project_id, ticket_id, ticket_role, prompt FROM queue WHERE project_id = ? AND status = 'pending' ORDER BY id ASC LIMIT 1",
+            (project_id,),
+        )
+        row = await cur.fetchone()
+        if row:
+            await conn.execute(
+                "UPDATE queue SET status = 'running' WHERE id = ?",
+                (row[0],),
             )
-            row = await cur.fetchone()
-            if row:
-                await conn.execute(
-                    "UPDATE queue SET status = 'running' WHERE id = ?",
-                    (row[0],),
-                )
-                await conn.commit()
-        except Exception:
-            logger.exception("Failed to dequeue event for project %s", project_id)
+            await conn.commit()
+    except Exception:
+        logger.exception("Failed to dequeue event for project %s", project_id)
     if row:
         return (row[0], row[1], row[2], row[3], row[4])
     return None
@@ -173,50 +197,50 @@ async def dequeue_next_event(project_id: str) -> tuple | None:
 
 async def update_queue_status(queue_id: int, status: Literal["pending", "running", "completed", "failed"]) -> None:
     """Update the status of a queue item."""
-    async with _ensure_db() as conn:
-        try:
-            await conn.execute("UPDATE queue SET status = ? WHERE id = ?", (status, queue_id))
-            await conn.commit()
-        except Exception:
-            logger.exception("Failed to update queue status for item %s to '%s'", queue_id, status)
+    conn = await _ensure_db()
+    try:
+        await conn.execute("UPDATE queue SET status = ? WHERE id = ?", (status, queue_id))
+        await conn.commit()
+    except Exception:
+        logger.exception("Failed to update queue status for item %s to '%s'", queue_id, status)
 
 
 async def get_pending_count(project_id: str) -> int:
     """Return the count of pending events for a project (useful for logging)."""
-    async with _ensure_db() as conn:
-        try:
-            cur = await conn.execute(
-                "SELECT COUNT(*) FROM queue WHERE project_id = ? AND status = 'pending'",
-                (project_id,),
-            )
-            row = await cur.fetchone()
-            return row[0] if row else 0
-        except Exception:
-            return 0
+    conn = await _ensure_db()
+    try:
+        cur = await conn.execute(
+            "SELECT COUNT(*) FROM queue WHERE project_id = ? AND status = 'pending'",
+            (project_id,),
+        )
+        row = await cur.fetchone()
+        return row[0] if row else 0
+    except Exception:
+        return 0
 
 
 async def reset_running_items(project_id: str) -> None:
     """Reset any 'running' queue items for *project_id* back to 'pending'."""
-    async with _ensure_db() as conn:
-        try:
-            await conn.execute(
-                "UPDATE queue SET status = 'pending' WHERE status = 'running' AND project_id = ?",
-                (project_id,),
-            )
-            await conn.commit()
-        except Exception:
-            logger.exception("Failed to reset running items for project %s", project_id)
+    conn = await _ensure_db()
+    try:
+        await conn.execute(
+            "UPDATE queue SET status = 'pending' WHERE status = 'running' AND project_id = ?",
+            (project_id,),
+        )
+        await conn.commit()
+    except Exception:
+        logger.exception("Failed to reset running items for project %s", project_id)
 
 
 async def get_active_projects() -> list[str]:
     """Return a list of distinct project IDs that have pending or running queue items."""
-    async with _ensure_db() as conn:
-        try:
-            cur = await conn.execute(
-                "SELECT DISTINCT project_id FROM queue WHERE status IN ('pending', 'running')"
-            )
-            rows = await cur.fetchall()
-            return [r[0] for r in rows]
-        except Exception:
-            logger.exception("Failed to get active projects")
-            return []
+    conn = await _ensure_db()
+    try:
+        cur = await conn.execute(
+            "SELECT DISTINCT project_id FROM queue WHERE status IN ('pending', 'running')"
+        )
+        rows = await cur.fetchall()
+        return [r[0] for r in rows]
+    except Exception:
+        logger.exception("Failed to get active projects")
+        return []

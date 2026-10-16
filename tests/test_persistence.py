@@ -26,14 +26,14 @@ class TestSchemaCreation:
         p.DB_PATH = db_path
 
         try:
-            async with p._ensure_db() as conn:
-                cursor = await conn.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
-                )
-                tables = await cursor.fetchall()
-                table_names = {t[0] for t in tables}
-                assert "sessions" in table_names
-                assert "queue" in table_names
+            conn = await p._ensure_db()
+            cursor = await conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
+            )
+            tables = await cursor.fetchall()
+            table_names = {t[0] for t in tables}
+            assert "sessions" in table_names
+            assert "queue" in table_names
         finally:
             p.DB_PATH = original
 
@@ -45,12 +45,12 @@ class TestSchemaCreation:
         p.DB_PATH = db_path
 
         try:
-            async with p._ensure_db() as conn:
-                cursor = await conn.execute("PRAGMA table_info(sessions)")
-                rows = await cursor.fetchall()
-                columns = [row[1] for row in rows]
-                expected = {"project_id", "ticket_id", "ticket_role", "acp_session_id", "created_at", "last_active_at"}
-                assert expected.issubset(set(columns)), f"Missing columns: {expected - set(columns)}"
+            conn = await p._ensure_db()
+            cursor = await conn.execute("PRAGMA table_info(sessions)")
+            rows = await cursor.fetchall()
+            columns = [row[1] for row in rows]
+            expected = {"project_id", "ticket_id", "ticket_role", "acp_session_id", "created_at", "last_active_at"}
+            assert expected.issubset(set(columns)), f"Missing columns: {expected - set(columns)}"
         finally:
             p.DB_PATH = original
 
@@ -62,12 +62,12 @@ class TestSchemaCreation:
         p.DB_PATH = db_path
 
         try:
-            async with p._ensure_db() as conn:
-                cursor = await conn.execute("PRAGMA table_info(queue)")
-                rows = await cursor.fetchall()
-                columns = [row[1] for row in rows]
-                expected = {"id", "project_id", "ticket_id", "ticket_role", "prompt", "status", "enqueued_at"}
-                assert expected.issubset(set(columns))
+            conn = await p._ensure_db()
+            cursor = await conn.execute("PRAGMA table_info(queue)")
+            rows = await cursor.fetchall()
+            columns = [row[1] for row in rows]
+            expected = {"id", "project_id", "ticket_id", "ticket_role", "prompt", "status", "enqueued_at"}
+            assert expected.issubset(set(columns))
         finally:
             p.DB_PATH = original
 
