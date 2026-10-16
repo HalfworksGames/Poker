@@ -107,13 +107,14 @@ class TestWebhookFiltering:
         assert data["reason"] == "no agent mentioned"
 
     def test_drops_agent_self_comments(self, client):
+        """Agent mentioning itself should be dropped to prevent loops."""
         c, mocks = client
-        payload = _sample_payload(comment_text="I'm working on this", author_login="qwen")
+        payload = _sample_payload(comment_text="I'm working on this @qwen", author_login="qwen")
         resp = c.post("/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: WEBHOOK_SECRET})
         assert resp.status_code == 200
         data = resp.json()
         assert data["status"] == "ignored"
-        assert data["reason"] == "no agent mentioned"
+        assert data["reason"] == "all mentioned agents are the comment author"
 
     def test_drops_when_agent_not_mentioned(self, client):
         c, mocks = client
