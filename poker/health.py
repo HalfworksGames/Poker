@@ -49,7 +49,7 @@ def _check_acp_health() -> dict:
     return {"status": "ok"}
 
 
-def _check_youtrack_health() -> dict:
+async def _check_youtrack_health() -> dict:
     """Verify YouTrack connectivity (lightweight — does not fetch issues)."""
     from .config import get_config
 
@@ -69,8 +69,8 @@ def _check_youtrack_health() -> dict:
         "Accept": "application/json",
     }
     try:
-        with httpx.Client(timeout=5.0) as client:
-            resp = client.get(url, headers=headers)
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            resp = await client.get(url, headers=headers)
             if resp.status_code == 200:
                 return {"status": "ok"}
             return {"status": "error", "detail": f"HTTP {resp.status_code}"}
@@ -84,9 +84,9 @@ async def health() -> dict:
 
     Includes basic status for each key subsystem.
     """
-    sqlite_status = _check_sqlite_health()
+    sqlite_status = await asyncio.to_thread(_check_sqlite_health)
     acp_status = _check_acp_health()
-    youtrack_status = _check_youtrack_health()
+    youtrack_status = await _check_youtrack_health()
 
     return {
         "status": "ok",
@@ -108,9 +108,11 @@ async def ready() -> Response:
 
     Returns 503 if any critical dependency is unavailable.
     """
+    database_status = await asyncio.to_thread(_check_sqlite_health)
+    acp_status = _check_acp_health()
     checks = {
-        "database": _check_sqlite_health(),
-        "acp": _check_acp_health(),
+        "database": database_status,
+        "acp": acp_status,
     }
 
     healthy = all(check.get("status") == "ok" for check in checks.values())
