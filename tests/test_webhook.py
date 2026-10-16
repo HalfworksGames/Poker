@@ -259,7 +259,7 @@ class TestEnqueueAndPrompt:
         payload = _sample_payload(comment_text="@qwen check")
         resp = c.post("/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: WEBHOOK_SECRET})
 
-        prompt = mocks["enqueue"].call_args[0][2]
+        prompt = mocks["enqueue"].call_args[0][3]
         assert "Event:" not in prompt
 
     def test_kicks_off_queue_worker(self, client):
