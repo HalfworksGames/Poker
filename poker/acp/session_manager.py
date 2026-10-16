@@ -49,7 +49,7 @@ class SessionManager:
                 # DB has a session but agent is idle — load it into the client.
                 # create_session(session_id=...) loads the existing session and
                 # sets auto mode, ensuring the client points to the correct session.
-                acp_id = await client.create_session(session_id=existing)
+                acp_id = await client.create_session(session_id=existing, project_id=project_id)
                 return acp_id
 
             # No existing session — create a new one and persist it.
