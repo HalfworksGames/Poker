@@ -15,8 +15,8 @@ def tmp_project(tmp_path: Path) -> Path:
     """Create a temporary directory that looks like a project with .poker.json and config.json."""
     poker = {
         "roles": {
-            "planner": {"skills": ["youtrack", "planner"], "agent": {"login": "qwen"}},
-            "executor": {"skills": ["youtrack", "coder"], "agent": {"login": "qwen"}},
+            "planner": {"skills": ["youtrack", "planner"], "agent": {"login": "planner"}},
+            "executor": {"skills": ["youtrack", "coder"], "agent": {"login": "executor"}},
             "reviewer": {"skills": ["youtrack", "coder"], "agent": {"login": "alice"}},
         }
     }
