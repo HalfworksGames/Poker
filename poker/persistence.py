@@ -15,6 +15,8 @@ logger = get_logger("persistence")
 DB_PATH = Path.home() / ".cache" / "poker" / "poker.db"
 
 _SCHEMA = """\
+PRAGMA journal_mode=WAL;
+
 CREATE TABLE IF NOT EXISTS sessions (
     id             INTEGER PRIMARY KEY,
     project_id     TEXT,
