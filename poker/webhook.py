@@ -1,6 +1,7 @@
 """YouTrack webhook handler."""
 
 import asyncio
+import hmac
 import os
 import re
 from datetime import datetime, timezone
@@ -33,7 +34,7 @@ def _verify_webhook_secret(secret: str) -> bool:
     if not config_secret:
         logger.warning("Webhook secret not configured — skipping authentication")
         return True
-    return secret == config_secret
+    return hmac.compare_digest(secret, config_secret)
 
 
 async def handle_youtrack_webhook(request: Request):
