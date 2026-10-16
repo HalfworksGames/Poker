@@ -22,6 +22,7 @@ logger = get_logger(__name__)
 
 app = FastAPI()
 register_health_routes(app)
+register_webhook_routes(app)
 
 
 def get_acp_from_app_state() -> tuple["ACPClient", "SessionManager"]:
