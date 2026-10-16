@@ -135,9 +135,10 @@ async def handle_youtrack_webhook(request: Request):
             logger.info("Enqueued event %s for %s (project=%s, role=%s)", queue_id, issue_id, project_id, role_name)
             queued_roles.append({"role": role_name, "queue_id": queue_id})
 
-    # Resolve ACP dependencies via DI and pass them to the queue worker.
-    acp_client, acp_session_manager = get_acp_dependencies()
-    asyncio.create_task(start_queue_worker(project_id, acp_client, acp_session_manager))
+    if queued_roles:
+        # Resolve ACP dependencies via DI and pass them to the queue worker.
+        acp_client, acp_session_manager = get_acp_dependencies()
+        asyncio.create_task(start_queue_worker(project_id, acp_client, acp_session_manager))
 
     return JSONResponse(content={
         "status": "queued" if queued_roles else "ignored",
