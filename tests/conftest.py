@@ -89,6 +89,19 @@ def _clear_config_cache():
     config.load_project_poker_config.cache_clear()
 
 
+def pytest_sessionfinish(session, exitstatus):
+    """Close the shared aiosqlite connection at session teardown so its
+    background thread does not survive past the test run and cause a hang."""
+    import asyncio
+
+    from poker import persistence
+
+    try:
+        asyncio.run(persistence.close_db())
+    except Exception:
+        pass
+
+
 @pytest.fixture()
 def _patch_db(monkeypatch: pytest.MonkeyPatch, db_path: Path):
     """Helper to patch persistence.DB_PATH and _ensure_db for a test."""
