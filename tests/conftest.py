@@ -78,33 +78,6 @@ def sample_db(db_path: Path) -> None:
     conn.close()
 
 
-@pytest.fixture()
-def populated_db(db_path: Path) -> sqlite3.Connection:
-    """Create a database with sample sessions and queue items."""
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(db_path))
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute(
-        "INSERT INTO sessions (project_id, ticket_id, ticket_role, acp_session_id, created_at, last_active_at) VALUES (?, ?, ?, ?, ?, ?)",
-        ("PRI", "PRI-1", "planner", "session_abc", "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z"),
-    )
-    conn.execute(
-        "INSERT INTO sessions (project_id, ticket_id, ticket_role, acp_session_id, created_at, last_active_at) VALUES (?, ?, ?, ?, ?, ?)",
-        ("PRI", "PRI-1", "executor", "session_def", "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z"),
-    )
-    conn.execute(
-        "INSERT INTO queue (project_id, ticket_id, ticket_role, prompt, status, enqueued_at) VALUES (?, ?, ?, ?, ?, ?)",
-        ("PRI", "PRI-1", "planner", "prompt text", "pending", "2026-01-01T00:00:00Z"),
-    )
-    conn.execute(
-        "INSERT INTO queue (project_id, ticket_id, ticket_role, prompt, status, enqueued_at) VALUES (?, ?, ?, ?, ?, ?)",
-        ("PRI", "PRI-2", "reviewer", "prompt text 2", "failed", "2026-01-01T00:00:00Z"),
-    )
-    conn.commit()
-    conn.close()
-    return sqlite3.connect(str(db_path))
-
-
 @pytest.fixture(autouse=True)
 def _clear_config_cache():
     """Clear lru_cache on config loaders so tmp config files are picked up."""
