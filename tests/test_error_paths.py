@@ -293,7 +293,9 @@ class TestACPErrorPaths:
         acp._process.stdout.readline = AsyncMock(side_effect=[response_msg, b""])
 
         async def _coro():
-            future = asyncio.get_event_loop().create_future()
+            loop = asyncio.get_running_loop()
+            future = loop.create_future()
+
             acp._pending_responses[1] = future
             asyncio.create_task(acp._read_loop())
             await asyncio.sleep(0.05)
@@ -314,7 +316,9 @@ class TestACPErrorPaths:
         acp._process.stdout.readline = AsyncMock(side_effect=[error_msg.encode(), b""])
 
         async def _coro():
-            future = asyncio.get_event_loop().create_future()
+            loop = asyncio.get_running_loop()
+            future = loop.create_future()
+
             acp._pending_responses[1] = future
             asyncio.create_task(acp._read_loop())
             await asyncio.sleep(0.05)
