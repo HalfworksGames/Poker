@@ -98,10 +98,8 @@ class ACPClient:
                     else:
                         future.set_result(message.get("result", {}))
             elif not req_id:
-                #print(f"[ACP] Unmatched notification: {message}")
                 continue
             else:
-                #print(f"[ACP] Unmatched message (id={req_id}): {message}")
                 continue
 
     async def _notification(self, method: str, params: dict | None = None) -> None:

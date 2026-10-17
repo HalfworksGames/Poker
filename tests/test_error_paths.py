@@ -20,22 +20,6 @@ from poker.acp.client import ACPClient
 from poker import persistence as _persistence_mod
 
 
-class _Patchers:
-    """Context-manager wrapper around a list of patch objects."""
-
-    def __init__(self, patchers: list):
-        self._patchers = patchers
-
-    def __enter__(self):
-        for p in self._patchers:
-            p.__enter__()
-        return self
-
-    def __exit__(self, *exc):
-        for p in reversed(self._patchers):
-            p.__exit__(*exc)
-
-
 def _make_db_conn(db_path):
     """Open a sync sqlite3 connection and ensure the tables exist."""
     conn = sqlite3.connect(str(db_path))
@@ -89,7 +73,7 @@ def _make_app_for_webhook(tmp_project):
         "enqueue": mock_enqueue_p,
         "worker": mock_worker_p,
         "acp": mock_acp_p,
-        "_patchers": _Patchers([mock_config_p, mock_enqueue_p, mock_worker_p, mock_acp_p]),
+        "_patchers": [mock_config_p, mock_enqueue_p, mock_worker_p, mock_acp_p],
         "_mock_acp": mock_acp,
         "_mock_sm": mock_sm,
     }
@@ -429,7 +413,9 @@ class TestCommentUpdatedEvent:
     def test_comment_updated_skips_fetch_issue_state_for_role_mention(self, tmp_project):
         """commentUpdated with an agent mention should not call fetch_issue_state."""
         app, mocks = _make_app_for_webhook(tmp_project)
-        with mocks["_patchers"]:
+        with contextlib.ExitStack() as stack:
+            for p in mocks["_patchers"]:
+                stack.enter_context(p)
             client = TestClient(app)
 
             payload = _sample_payload(
@@ -478,7 +464,9 @@ class TestCommentUpdatedEvent:
     def test_comment_updated_drops_non_mentioned(self, tmp_project):
         """commentUpdated without agent mention should be ignored."""
         app, mocks = _make_app_for_webhook(tmp_project)
-        with mocks["_patchers"]:
+        with contextlib.ExitStack() as stack:
+            for p in mocks["_patchers"]:
+                stack.enter_context(p)
             client = TestClient(app)
 
             payload = _sample_payload(

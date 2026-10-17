@@ -1,6 +1,5 @@
 import functools
 import json
-import os
 from pathlib import Path
 
 from .logging_config import get_logger

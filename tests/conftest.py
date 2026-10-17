@@ -85,8 +85,6 @@ def _clear_config_cache():
     config.load_config.cache_clear()
     config.load_project_poker_config.cache_clear()
     yield
-    config.load_config.cache_clear()
-    config.load_project_poker_config.cache_clear()
 
 
 def pytest_sessionfinish(session, exitstatus):

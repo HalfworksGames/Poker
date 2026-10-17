@@ -1,6 +1,5 @@
 """FastAPI application entry point."""
 
-import asyncio
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING
 
@@ -32,8 +31,6 @@ def get_acp_from_app_state() -> tuple["ACPClient", "SessionManager"]:
     ``app.state.acp_client`` and ``app.state.acp_session_manager`` during
     startup.
     """
-    from starlette.applications import Starlette
-
     # Lazy import to avoid circular dependencies.
     from .acp.client import ACPClient
     from .acp.session_manager import SessionManager

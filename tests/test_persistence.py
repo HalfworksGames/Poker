@@ -9,12 +9,6 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 
-@pytest.fixture(autouse=True)
-def _set_event_loop_policy():
-    """Ensure asyncio runs with the default policy."""
-    pass
-
-
 class TestSchemaCreation:
     """Verify _ensure_db creates the correct tables."""
 
