@@ -299,8 +299,10 @@ class TestQueueCRUD:
         try:
             await p.enqueue_event("PRI", "PRI-800", "planner", "p1")
             await p.enqueue_event("PRI", "PRI-801", "executor", "p2")
-            await p.enqueue_event("PRI", "PRI-802", "reviewer", "f1")
-            await p.update_queue_status(3, "failed")
+            qid = await p.enqueue_event("PRI", "PRI-802", "reviewer", "f1")
+
+            await p.update_queue_status(qid, "failed")
+
 
             count = await p.get_pending_count("PRI")
             assert count == 2
