@@ -119,7 +119,34 @@ YouTrack sends webhook notifications for events via the **Webhook Triggers** app
 2. Navigate to **Administration** → **Apps** → **Webhook Triggers**.
 3. Select the **Projects** tab, click **Manage projects**, and add your target project(s).
 
-### Step 2: Configure the Endpoint
+### Step 2: Set the Webhook Token (Authentication)
+
+Both YouTrack and Poker support a shared secret to authenticate webhook requests. This is configured **per-project** in `.poker.user.json` under `youtrack.auth`.
+
+1. **In YouTrack:** Go to your project → **Settings** → **Apps** → **Webhook Triggers**. In the **Webhook Token** field, enter a secret string of your choice.
+2. **In Poker:** Add the matching auth config to your `.poker.user.json`:
+
+   ```json
+   {
+     "youtrack": {
+       "base_url": "http://localhost:8080",
+       "token": "perm-your-token-here",
+       "auth": {
+         "header": "X-YouTrack-Token",
+         "token": "your-shared-secret-here"
+       }
+     }
+   }
+   ```
+
+   | Field | Description |
+   |-------|-------------|
+   | `auth.header` | HTTP header name carrying the secret. Default: `X-YouTrack-Token` (YouTrack's built-in default). |
+   | `auth.token` | The shared secret that must match YouTrack's Webhook Token. |
+
+The token must match on both sides. If no auth is configured in Poker, requests are accepted without authentication (with a one-time warning log).
+
+### Step 3: Configure the Endpoint
 
 1. Go to your project → **Settings** → **Apps** → **Webhook Triggers**.
 2. In the **Settings** tab, enter the Poker endpoint in the **All events** field:

@@ -26,27 +26,37 @@ logger = get_logger("poker.webhook")
 _secret_warning_logged = False
 
 COMMENT_EVENTS = {"commentAdded", "commentUpdated"}
-WEBHOOK_SECRET_HEADER = "X-Webhook-Secret"
+DEFAULT_WEBHOOK_HEADER = "X-YouTrack-Token"
+
+# Backwards-compatible alias for test imports
+WEBHOOK_SECRET_HEADER = DEFAULT_WEBHOOK_HEADER
 
 
-def _verify_webhook_secret(secret: str) -> bool:
-    """Verify a secret token against the configured webhook secret using constant-time comparison."""
-    config_secret = get_config().get("webhook", {}).get("secret", "")
-    if not config_secret:
+def _verify_webhook_secret(
+    raw_secret: str,
+    project_config: dict | None,
+    request: Request,
+) -> bool:
+    """Verify a secret token against the project-local ``youtrack.auth`` config."""
+    auth_config = (project_config or {}).get("youtrack", {}).get("auth") or {}
+    header = auth_config.get("header", DEFAULT_WEBHOOK_HEADER)
+    token = auth_config.get("token", "")
+
+    if not token:
         global _secret_warning_logged
         if not _secret_warning_logged:
             _secret_warning_logged = True
-            logger.warning("Webhook secret not configured — skipping authentication")
+            logger.warning(
+                "Webhook auth not configured — skipping authentication "
+                "(set youtrack.auth in .poker.user.json)",
+            )
         return True
-    return hmac.compare_digest(secret, config_secret)
+
+    request_header = request.headers.get(header, "")
+    return hmac.compare_digest(request_header, token)
 
 
 async def handle_youtrack_webhook(request: Request):
-    # Authenticate the request
-    raw_secret = request.headers.get(WEBHOOK_SECRET_HEADER, "")
-    if not _verify_webhook_secret(raw_secret):
-        raise HTTPException(status_code=401, detail="Invalid or missing webhook secret")
-
     payload = await request.json()
 
     event      = payload.get("event")
@@ -58,17 +68,31 @@ async def handle_youtrack_webhook(request: Request):
     if not event or not issue_id or not project_id:
         raise HTTPException(status_code=400, detail="Missing required webhook fields (event, id, project.key)")
 
-    config       = get_config()
-    agent_config = config.get("agent", {})
+    app_config = get_config()
+    agent_config = app_config.get("agent", {})
     agent_login = agent_config.get("login", "")
     agent_mention = agent_config.get("mention", f"@{agent_login}")
-    project_map  = config.get("projects", {})
+    project_map  = app_config.get("projects", {})
 
     # Resolve project path early
     project_path = project_map.get(project_id)
     if not project_path or not os.path.exists(project_path):
         logger.warning("No directory mapping found for project '%s'", project_id)
         raise HTTPException(status_code=404, detail=f"Project path for '{project_id}' not found")
+
+    # Load project config before verifying webhook secret
+    project_config = load_project_poker_config(project_path)
+    if not project_config:
+        logger.warning("Dropping %s — .poker.json not found in '%s'", event, project_path)
+        raise HTTPException(
+            status_code=400,
+            detail=f"Project '{project_id}' missing .poker.json in '{project_path}'",
+        )
+
+    # Authenticate the request against project-local youtrack.auth
+    raw_secret = request.headers.get(DEFAULT_WEBHOOK_HEADER, "")
+    if not _verify_webhook_secret(raw_secret, project_config, request):
+        raise HTTPException(status_code=401, detail="Invalid or missing webhook secret")
 
     # Only comments are actionable — drop everything else silently
     if event not in COMMENT_EVENTS:
@@ -84,14 +108,8 @@ async def handle_youtrack_webhook(request: Request):
     author_login = comment.get("author", {}).get("login", "")
     author_name  = comment.get("author", {}).get("fullName", "Unknown")
 
-    # Load merged project config (includes roles, youtrack from .poker.user.json)
-    poker_config = load_project_poker_config(project_path)
-    if not poker_config:
-        logger.warning("Dropping %s — .poker.json not found in '%s'", event, project_path)
-        return JSONResponse(content={"status": "ignored", "reason": "no .poker.json in project", "event": event, "issue": issue_id})
-
     # Collect all known agent logins from roles
-    roles = poker_config.get("roles", {})
+    roles = project_config.get("roles", {})
     agent_logins = set()
     for role_data in roles.values():
         agent = role_data.get("agent", {})
@@ -121,7 +139,7 @@ async def handle_youtrack_webhook(request: Request):
             logger.info("Dropping %s — %s is the comment author", event, mentioned_login)
             continue
 
-        role_result = resolve_agent_role(poker_config, mentioned_login)
+        role_result = resolve_agent_role(project_config, mentioned_login)
         if role_result:
             role_name, role_agent_login, skills = role_result
             prompt = format_mention_prompt(

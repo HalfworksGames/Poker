@@ -54,16 +54,30 @@ def client(tmp_project):
     mock_sm = MagicMock()
     # Patch config to use tmp_project path
     with patch("poker.config.load_config") as mock_config, \
+         patch("poker.webhook.load_project_poker_config") as mock_poker_config, \
          patch("poker.webhook.enqueue_event") as mock_enqueue, \
          patch("poker.webhook.start_queue_worker") as mock_worker, \
          patch("poker.main.get_acp_from_app_state", return_value=(mock_acp, mock_sm)):
 
         mock_config.return_value = {
             "acp": {"command": ["kimi", "acp"]},
-            "youtrack": {"base_url": "http://localhost:8080", "token": "perm-test"},
-            "webhook": {"secret": "test-webhook-secret"},
+            "youtrack": {
+                "base_url": "http://localhost:8080",
+                "token": "perm-test",
+                "auth": {"header": "X-YouTrack-Token", "token": "test-webhook-secret"},
+            },
             "agent": {"login": "planner", "mention": "@planner"},
             "projects": {"PRI": str(tmp_project)},
+        }
+        # Default project config with auth enabled
+        mock_poker_config.return_value = {
+            "roles": {
+                "planner": {"skills": ["youtrack", "planner"], "agent": {"login": "planner"}},
+                "reviewer": {"skills": ["youtrack", "reviewer"], "agent": {"login": "alice"}},
+            },
+            "youtrack": {
+                "auth": {"header": "X-YouTrack-Token", "token": "test-webhook-secret"},
+            },
         }
         mock_enqueue.return_value = 1
         mock_worker.return_value = None
@@ -71,6 +85,7 @@ def client(tmp_project):
         client = TestClient(app)
         yield client, {
             "config": mock_config,
+            "poker_config": mock_poker_config,
             "enqueue": mock_enqueue,
             "worker": mock_worker,
         }
@@ -276,17 +291,15 @@ class TestEdgeCases:
         assert data["status"] == "ignored"
         assert data["reason"] == "no comments"
 
-    def test_no_poker_config_returns_ignored(self, client):
+    def test_no_poker_config_returns_400(self, client):
+        """When project config is missing (no .poker.json), return 400."""
         c, mocks = client
         import poker.webhook as webhook_mod
         with patch.object(webhook_mod, "load_project_poker_config") as mock_poker:
             mock_poker.return_value = None
             payload = _sample_payload(comment_text="@planner hello")
             resp = c.post("/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: WEBHOOK_SECRET})
-            assert resp.status_code == 200
-            data = resp.json()
-            assert data["status"] == "ignored"
-            assert data["reason"] == "no .poker.json in project"
+            assert resp.status_code == 400
 
     def test_multiple_mentions_dispatch_multiple_events(self, client):
         """@planner @alice should dispatch two events."""
@@ -321,15 +334,20 @@ class TestWebhookAuthentication:
     def test_valid_secret_proceeds(self, client):
         c, mocks = client
         payload = _sample_payload(comment_text="@planner go")
-        resp = c.post("/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: WEBHOOK_SECRET})
+        resp = c.post("/webhook/youtrack", json=payload, headers={"X-YouTrack-Token": "test-webhook-secret"})
         assert resp.status_code == 200
         data = resp.json()
         assert data["status"] == "queued"
 
     def test_no_secret_config_skips_auth(self, client):
+        """When youtrack.auth is not set in project config, skip authentication."""
         c, mocks = client
-        # Override config to have no webhook secret
-        mocks["config"].return_value["webhook"] = {}
+        # Override project config to have no auth
+        mocks["poker_config"].return_value = {
+            "roles": {
+                "planner": {"skills": ["youtrack", "planner"], "agent": {"login": "planner"}},
+            },
+        }
         payload = _sample_payload(comment_text="@planner go")
         resp = c.post("/webhook/youtrack", json=payload)
         assert resp.status_code == 200
@@ -342,10 +360,10 @@ class TestWebhookAuthentication:
 class TestConfigValidation:
     """Tests that exercise the runtime config loading path."""
 
-    def test_duplicate_agent_logins_returns_ignored(self, client, tmp_project):
+    def test_duplicate_agent_logins_returns_400(self, client, tmp_project):
         """A .poker.json with duplicate agent logins should be rejected by
         validate_agent_roles, causing load_project_poker_config to return None
-        and the webhook to return 'ignored'."""
+        and the webhook to return 400."""
         c, mocks = client
 
         # Write a config with duplicate logins (planner and executor both map to "dup")
@@ -358,16 +376,16 @@ class TestConfigValidation:
         }
         (tmp_project / ".poker.json").write_text(json.dumps(broken_config))
 
-        # Clear the lru_cache so the next call re-reads the file
+        # Clear the lru_cache and override the fixture mock so the real
+        # function reads the broken file from disk.
         import poker.config as config_mod
+        import poker.webhook as webhook_mod
         config_mod.load_project_poker_config.cache_clear()
-
-        payload = _sample_payload(comment_text="@dup help")
-        resp = c.post("/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: WEBHOOK_SECRET})
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["status"] == "ignored"
-        assert data["reason"] == "no .poker.json in project"
+        with patch.object(webhook_mod, "load_project_poker_config") as mock_poker:
+            mock_poker.side_effect = lambda path: config_mod.load_project_poker_config(path)
+            payload = _sample_payload(comment_text="@dup help")
+            resp = c.post("/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: WEBHOOK_SECRET})
+            assert resp.status_code == 400
 
     def test_valid_config_from_fixture_file(self, client, tmp_project):
         """Load working.poker.json from disk and verify the runtime path
