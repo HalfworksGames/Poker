@@ -70,16 +70,19 @@ def load_project_poker_config(project_path: str) -> dict | None:
     user = _load_json_file(project_path, ".poker.user.json")
     if not base and not user:
         return None
-    if not user:
-        return base
-    if not base:
-        return user
-    merged = _deep_merge(base, user)
 
     # Validate: each agent login must map to exactly one role
     from .roles import validate_agent_roles
-    agent_map = validate_agent_roles(merged)
-    if agent_map is None and merged.get("roles"):
+
+    if not user:
+        config = base
+    elif not base:
+        config = user
+    else:
+        config = _deep_merge(base, user)
+
+    agent_map = validate_agent_roles(config)
+    if agent_map is None and config.get("roles"):
         logger.error("Agent role validation failed for '%s' — rejecting config", project_path)
         return None
-    return merged
+    return config
