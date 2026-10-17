@@ -335,3 +335,57 @@ class TestWebhookAuthentication:
         assert resp.status_code == 200
         data = resp.json()
         assert data["status"] == "queued"
+
+
+# -- Config validation tests -------------------------------------------------
+
+class TestConfigValidation:
+    """Tests that exercise the runtime config loading path."""
+
+    def test_duplicate_agent_logins_returns_ignored(self, client, tmp_project):
+        """A .poker.json with duplicate agent logins should be rejected by
+        validate_agent_roles, causing load_project_poker_config to return None
+        and the webhook to return 'ignored'."""
+        c, mocks = client
+
+        # Write a config with duplicate logins (planner and executor both map to "dup")
+        broken_config = {
+            "roles": {
+                "planner": {"skills": ["youtrack"], "agent": {"login": "dup"}},
+                "executor": {"skills": ["youtrack"], "agent": {"login": "dup"}},
+                "reviewer": {"skills": ["youtrack"], "agent": {"login": "alice"}},
+            }
+        }
+        (tmp_project / ".poker.json").write_text(json.dumps(broken_config))
+
+        # Clear the lru_cache so the next call re-reads the file
+        import poker.config as config_mod
+        config_mod.load_project_poker_config.cache_clear()
+
+        payload = _sample_payload(comment_text="@dup help")
+        resp = c.post("/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: WEBHOOK_SECRET})
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["status"] == "ignored"
+        assert data["reason"] == "no .poker.json in project"
+
+    def test_valid_config_from_fixture_file(self, client, tmp_project):
+        """Load working.poker.json from disk and verify the runtime path
+        correctly loads and validates a config with distinct agent logins."""
+        c, mocks = client
+
+        # Load the fixture file and write it as the project's .poker.json
+        fixture_path = Path(__file__).resolve().parent.parent / "tests" / "fixtures" / "working.poker.json"
+        (tmp_project / ".poker.json").write_text(fixture_path.read_text())
+
+        # Clear the lru_cache so the next call re-reads the file
+        import poker.config as config_mod
+        config_mod.load_project_poker_config.cache_clear()
+
+        payload = _sample_payload(comment_text="@planner help")
+        resp = c.post("/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: WEBHOOK_SECRET})
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["status"] == "queued"
+        assert len(data["roles"]) == 1
+        assert data["roles"][0]["role"] == "planner"
