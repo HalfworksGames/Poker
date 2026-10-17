@@ -86,7 +86,6 @@ def integration_app(tmp_project, db_path):
          patch.object(sm_mod, "acp_client", real_acp), \
          patch.object(sm_mod, "acp_session_manager", real_sm), \
          patch("poker.config.load_config") as mock_config, \
-         patch.object(webhook_mod, "load_project_poker_config") as mock_poker, \
          patch.object(webhook_mod, "start_queue_worker") as mock_worker, \
          patch("poker.main.get_acp_from_app_state", return_value=(real_acp, real_sm)):
 
@@ -94,13 +93,6 @@ def integration_app(tmp_project, db_path):
             "acp": {"command": ["kimi", "acp"]},
             "youtrack": {"base_url": "http://localhost:8080", "token": "perm-test"},
             "projects": {"PRI": str(tmp_project)},
-        }
-        mock_poker.return_value = {
-            "roles": {
-                "planner": {"skills": ["youtrack", "planner"], "agent": {"login": "qwen"}},
-                "executor": {"skills": ["youtrack", "coder"], "agent": {"login": "qwen"}},
-                "reviewer": {"skills": ["youtrack", "reviewer"], "agent": {"login": "alice"}},
-            }
         }
 
         # Initialize the database tables
@@ -112,7 +104,6 @@ def integration_app(tmp_project, db_path):
 
         yield client, {
             "config": mock_config,
-            "poker": mock_poker,
             "acp": real_acp,
             "session_manager": real_sm,
             "db_path": db_path,
@@ -246,7 +237,7 @@ class TestMultipleTickets:
 
         # First ticket
         resp1 = await asyncio.to_thread(client.post, "/webhook/youtrack", json=_payload(
-            comment_text="@qwen fix ticket one",
+            comment_text="@planner fix ticket one",
             issue_id="PRI-300",
             summary="Ticket one",
         ))
@@ -254,7 +245,7 @@ class TestMultipleTickets:
 
         # Second ticket
         resp2 = await asyncio.to_thread(client.post, "/webhook/youtrack", json=_payload(
-            comment_text="@qwen fix ticket two",
+            comment_text="@planner fix ticket two",
             issue_id="PRI-301",
             summary="Ticket two",
             timestamp="2026-10-11T14:01:00.000Z",
@@ -299,14 +290,14 @@ class TestSessionReuse:
 
         # First comment
         await asyncio.to_thread(client.post, "/webhook/youtrack", json=_payload(
-            comment_text="@qwen first comment",
+            comment_text="@planner first comment",
             issue_id="PRI-400",
             summary="Shared ticket",
         ))
 
         # Second comment (different timestamp to simulate real timing)
         await asyncio.to_thread(client.post, "/webhook/youtrack", json=_payload(
-            comment_text="@qwen second comment",
+            comment_text="@planner second comment",
             issue_id="PRI-400",
             summary="Shared ticket",
             timestamp="2026-10-11T15:01:00.000Z",
@@ -410,12 +401,12 @@ class TestQueuePersistence:
 
         # Enqueue two items
         await asyncio.to_thread(client.post, "/webhook/youtrack", json=_payload(
-            comment_text="@qwen first",
+            comment_text="@planner first",
             issue_id="PRI-600",
             summary="First",
         ))
         await asyncio.to_thread(client.post, "/webhook/youtrack", json=_payload(
-            comment_text="@qwen second",
+            comment_text="@planner second",
             issue_id="PRI-601",
             summary="Second",
             timestamp="2026-10-11T17:01:00.000Z",
@@ -465,7 +456,7 @@ class TestMultipleMentions:
         client, mocks = integration_app
 
         payload = _payload(
-            comment_text="@alice @qwen work on this",
+            comment_text="@alice @planner work on this",
             issue_id="PRI-700",
             summary="Multi-mention",
         )
@@ -485,6 +476,6 @@ class TestMultipleMentions:
             states = [r[0] for r in rows]
             assert len(states) == 2
             assert "reviewer" in states
-            assert "planner" in states or "executor" in states
+            assert "planner" in states
         finally:
             await db.close()

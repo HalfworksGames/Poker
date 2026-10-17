@@ -54,7 +54,6 @@ def client(tmp_project):
     mock_sm = MagicMock()
     # Patch config to use tmp_project path
     with patch("poker.config.load_config") as mock_config, \
-         patch("poker.webhook.load_project_poker_config") as mock_poker, \
          patch("poker.webhook.enqueue_event") as mock_enqueue, \
          patch("poker.webhook.start_queue_worker") as mock_worker, \
          patch("poker.main.get_acp_from_app_state", return_value=(mock_acp, mock_sm)):
@@ -63,15 +62,8 @@ def client(tmp_project):
             "acp": {"command": ["kimi", "acp"]},
             "youtrack": {"base_url": "http://localhost:8080", "token": "perm-test"},
             "webhook": {"secret": "test-webhook-secret"},
-            "agent": {"login": "qwen", "mention": "@qwen"},
+            "agent": {"login": "planner", "mention": "@planner"},
             "projects": {"PRI": str(tmp_project)},
-        }
-        mock_poker.return_value = {
-            "roles": {
-                "planner": {"skills": ["youtrack", "planner"], "agent": {"login": "qwen"}},
-                "executor": {"skills": ["youtrack", "coder"], "agent": {"login": "qwen"}},
-                "reviewer": {"skills": ["youtrack", "reviewer"], "agent": {"login": "alice"}},
-            }
         }
         mock_enqueue.return_value = 1
         mock_worker.return_value = None
@@ -79,7 +71,6 @@ def client(tmp_project):
         client = TestClient(app)
         yield client, {
             "config": mock_config,
-            "poker": mock_poker,
             "enqueue": mock_enqueue,
             "worker": mock_worker,
         }
@@ -109,7 +100,7 @@ class TestWebhookFiltering:
     def test_drops_agent_self_comments(self, client):
         """Agent mentioning itself should be dropped to prevent loops."""
         c, mocks = client
-        payload = _sample_payload(comment_text="I'm working on this @qwen", author_login="qwen")
+        payload = _sample_payload(comment_text="I'm working on this @planner", author_login="planner")
         resp = c.post("/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: WEBHOOK_SECRET})
         assert resp.status_code == 200
         data = resp.json()
@@ -142,13 +133,13 @@ class TestWebhookFiltering:
 class TestAgentMentionRouting:
     def test_agent_mention_routes_to_role(self, client):
         c, mocks = client
-        payload = _sample_payload(comment_text="hey @qwen please fix this")
+        payload = _sample_payload(comment_text="hey @planner please fix this")
         resp = c.post("/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: WEBHOOK_SECRET})
         assert resp.status_code == 200
         data = resp.json()
         assert data["status"] == "queued"
         assert len(data["roles"]) == 1
-        assert data["roles"][0]["role"] in ("planner", "executor")
+        assert data["roles"][0]["role"] == "planner"
 
     def test_alice_mention_routes_to_reviewer(self, client):
         c, mocks = client
@@ -164,31 +155,30 @@ class TestAgentMentionRouting:
         """Alice should not be dispatched for her own @alice mentions."""
         c, mocks = client
         payload = _sample_payload(
-            comment_text="@alice @qwen take a look",
+            comment_text="@alice @planner take a look",
             author_login="alice",
         )
         resp = c.post("/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: WEBHOOK_SECRET})
         assert resp.status_code == 200
         data = resp.json()
         assert data["status"] == "queued"
-        # Only qwen should be queued (alice is the author)
+        # Only planner should be queued (alice is the author)
         assert len(data["roles"]) == 1
-        assert data["roles"][0]["role"] in ("planner", "executor")
+        assert data["roles"][0]["role"] == "planner"
 
     def test_all_mentions_are_author_returns_ignored(self, client):
         """If all mentioned agents are the comment author, return ignored."""
         c, mocks = client
         payload = _sample_payload(
-            comment_text="@alice @qwen do this",
+            comment_text="@alice @alice do this",
             author_login="alice",
         )
-        # Note: qwen is also mentioned, so it should still be queued
-        # To test "all ignored", we need a config where alice owns all roles
         import poker.webhook as webhook_mod
         with patch.object(webhook_mod, "load_project_poker_config") as mock_poker:
             mock_poker.return_value = {
                 "roles": {
                     "planner": {"skills": ["youtrack"], "agent": {"login": "alice"}},
+                    "executor": {"skills": ["youtrack"], "agent": {"login": "alice"}},
                 }
             }
             resp = c.post("/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: WEBHOOK_SECRET})
@@ -199,7 +189,7 @@ class TestAgentMentionRouting:
 
     def test_case_insensitive_mention(self, client):
         c, mocks = client
-        payload = _sample_payload(comment_text="@QWEN help me")
+        payload = _sample_payload(comment_text="@PLANNER help me")
         resp = c.post("/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: WEBHOOK_SECRET})
         assert resp.status_code == 200
         data = resp.json()
@@ -241,7 +231,7 @@ class TestEnqueueAndPrompt:
 
     def test_prompt_contains_mention_context(self, client):
         c, mocks = client
-        payload = _sample_payload(comment_text="@qwen hello")
+        payload = _sample_payload(comment_text="@planner hello")
         resp = c.post("/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: WEBHOOK_SECRET})
 
         prompt = mocks["enqueue"].call_args[0][3]
@@ -249,15 +239,15 @@ class TestEnqueueAndPrompt:
 
     def test_prompt_contains_comment(self, client):
         c, mocks = client
-        payload = _sample_payload(comment_text="@qwen Please fix the login form.")
+        payload = _sample_payload(comment_text="@planner Please fix the login form.")
         resp = c.post("/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: WEBHOOK_SECRET})
 
         prompt = mocks["enqueue"].call_args[0][3]
-        assert "> @qwen Please fix the login form." in prompt
+        assert "> @planner Please fix the login form." in prompt
 
     def test_prompt_no_event_field(self, client):
         c, mocks = client
-        payload = _sample_payload(comment_text="@qwen check")
+        payload = _sample_payload(comment_text="@planner check")
         resp = c.post("/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: WEBHOOK_SECRET})
 
         prompt = mocks["enqueue"].call_args[0][3]
@@ -291,7 +281,7 @@ class TestEdgeCases:
         import poker.webhook as webhook_mod
         with patch.object(webhook_mod, "load_project_poker_config") as mock_poker:
             mock_poker.return_value = None
-            payload = _sample_payload(comment_text="@qwen hello")
+            payload = _sample_payload(comment_text="@planner hello")
             resp = c.post("/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: WEBHOOK_SECRET})
             assert resp.status_code == 200
             data = resp.json()
@@ -299,9 +289,9 @@ class TestEdgeCases:
             assert data["reason"] == "no .poker.json in project"
 
     def test_multiple_mentions_dispatch_multiple_events(self, client):
-        """@qwen @alice should dispatch two events."""
+        """@planner @alice should dispatch two events."""
         c, mocks = client
-        payload = _sample_payload(comment_text="@qwen @alice work on this", author_login="bob")
+        payload = _sample_payload(comment_text="@planner @alice work on this", author_login="bob")
         resp = c.post("/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: WEBHOOK_SECRET})
         assert resp.status_code == 200
         data = resp.json()
@@ -330,7 +320,7 @@ class TestWebhookAuthentication:
 
     def test_valid_secret_proceeds(self, client):
         c, mocks = client
-        payload = _sample_payload(comment_text="@qwen go")
+        payload = _sample_payload(comment_text="@planner go")
         resp = c.post("/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: WEBHOOK_SECRET})
         assert resp.status_code == 200
         data = resp.json()
@@ -340,7 +330,7 @@ class TestWebhookAuthentication:
         c, mocks = client
         # Override config to have no webhook secret
         mocks["config"].return_value["webhook"] = {}
-        payload = _sample_payload(comment_text="@qwen go")
+        payload = _sample_payload(comment_text="@planner go")
         resp = c.post("/webhook/youtrack", json=payload)
         assert resp.status_code == 200
         data = resp.json()

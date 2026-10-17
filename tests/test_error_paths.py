@@ -59,26 +59,19 @@ _DEFAULT_WEBHOOK_CONFIG = {
 
 _DEFAULT_POKER_CONFIG = {
     "roles": {
-        "planner": {"skills": ["youtrack", "planner"], "agent": {"login": "qwen"}},
-        "executor": {"skills": ["youtrack", "coder"], "agent": {"login": "qwen"}},
+        "planner": {"skills": ["youtrack", "planner"], "agent": {"login": "planner"}},
+        "executor": {"skills": ["youtrack", "coder"], "agent": {"login": "executor"}},
         "reviewer": {"skills": ["youtrack", "reviewer"], "agent": {"login": "alice"}},
     }
 }
 
 
-def _make_app_for_webhook(tmp_project, poker_config=None):
+def _make_app_for_webhook(tmp_project):
     """Build a FastAPI app with webhook routes and standard mocks.
 
     Returns ``(app, mocks_dict)``.  The caller MUST enter the returned
     patchers as a context manager (``with mocks["_patchers"]``) before
     sending any requests — the mocks are only active inside that block.
-
-    Parameters
-    ----------
-    tmp_project : pathlib.Path
-        Temporary project directory for the ``projects`` config mapping.
-    poker_config : dict, optional
-        Override for the default poker roles config.
     """
     app = FastAPI()
     register_webhook_routes(app)
@@ -87,21 +80,16 @@ def _make_app_for_webhook(tmp_project, poker_config=None):
 
     base_config = {**_DEFAULT_WEBHOOK_CONFIG, "projects": {"PRI": str(tmp_project)}}
     mock_config_p = patch("poker.webhook.get_config", return_value=base_config)
-    mock_poker_p = patch(
-        "poker.webhook.load_project_poker_config",
-        return_value=poker_config or _DEFAULT_POKER_CONFIG,
-    )
     mock_enqueue_p = patch("poker.webhook.enqueue_event", return_value=1)
     mock_worker_p = patch("poker.webhook.start_queue_worker")
     mock_acp_p = patch("poker.main.get_acp_from_app_state", return_value=(mock_acp, mock_sm))
 
     return app, {
         "config": mock_config_p,
-        "poker": mock_poker_p,
         "enqueue": mock_enqueue_p,
         "worker": mock_worker_p,
         "acp": mock_acp_p,
-        "_patchers": _Patchers([mock_config_p, mock_poker_p, mock_enqueue_p, mock_worker_p, mock_acp_p]),
+        "_patchers": _Patchers([mock_config_p, mock_enqueue_p, mock_worker_p, mock_acp_p]),
         "_mock_acp": mock_acp,
         "_mock_sm": mock_sm,
     }
@@ -383,18 +371,11 @@ class TestCommentUpdatedEvent:
         mock_sm = MagicMock()
 
         with patch("poker.webhook.get_config", return_value={
-                "agent": {"login": "qwen", "mention": "@qwen"},
+                "agent": {"login": "planner", "mention": "@planner"},
                 "acp": {"command": ["kimi", "acp"]},
                 "youtrack": {"base_url": "http://localhost:8080", "token": "perm-test"},
                 "projects": {"PRI": str(tmp_project)},
             }), \
-             patch("poker.webhook.load_project_poker_config", return_value={
-                 "roles": {
-                     "planner": {"skills": ["youtrack", "planner"], "agent": {"login": "qwen"}},
-                     "executor": {"skills": ["youtrack", "coder"], "agent": {"login": "qwen"}},
-                     "reviewer": {"skills": ["youtrack", "reviewer"], "agent": {"login": "alice"}},
-                 }
-             }), \
              patch("poker.webhook.enqueue_event", return_value=1), \
              patch("poker.webhook.start_queue_worker"), \
              patch("poker.main.get_acp_from_app_state", return_value=(mock_acp, mock_sm)):
@@ -402,7 +383,7 @@ class TestCommentUpdatedEvent:
 
             payload = _sample_payload(
                 event="commentUpdated",
-                comment_text="@qwen I updated my comment",
+                comment_text="@planner I updated my comment",
                 issue_id="PRI-100",
             )
             resp = client.post("/webhook/youtrack", json=payload)
@@ -419,18 +400,11 @@ class TestCommentUpdatedEvent:
         mock_sm = MagicMock()
 
         with patch("poker.webhook.get_config", return_value={
-                "agent": {"login": "qwen", "mention": "@qwen"},
+                "agent": {"login": "planner", "mention": "@planner"},
                 "acp": {"command": ["kimi", "acp"]},
                 "youtrack": {"base_url": "http://localhost:8080", "token": "perm-test"},
                 "projects": {"PRI": str(tmp_project)},
             }), \
-             patch("poker.webhook.load_project_poker_config", return_value={
-                 "roles": {
-                     "planner": {"skills": ["youtrack", "planner"], "agent": {"login": "qwen"}},
-                     "executor": {"skills": ["youtrack", "coder"], "agent": {"login": "qwen"}},
-                     "reviewer": {"skills": ["youtrack", "reviewer"], "agent": {"login": "alice"}},
-                 }
-             }), \
              patch("poker.webhook.enqueue_event", return_value=1) as mock_enqueue, \
              patch("poker.webhook.start_queue_worker") as mock_worker, \
              patch("poker.main.get_acp_from_app_state", return_value=(mock_acp, mock_sm)):
@@ -438,7 +412,7 @@ class TestCommentUpdatedEvent:
 
             payload = _sample_payload(
                 event="commentUpdated",
-                comment_text="@qwen updated description",
+                comment_text="@planner updated description",
                 issue_id="PRI-200",
                 summary="Updated issue",
             )
@@ -449,8 +423,7 @@ class TestCommentUpdatedEvent:
             call_args = mock_enqueue.call_args
             assert call_args[0][0] == "PRI"
             assert call_args[0][1] == "PRI-200"
-            # 3rd positional = ticket_role (planner/executor since qwen maps to both)
-            assert call_args[0][2] in ("planner", "executor")
+            assert call_args[0][2] == "planner"
             assert call_args[0][4] == "pending"
 
     def test_comment_updated_skips_fetch_issue_state_for_role_mention(self, tmp_project):
@@ -480,18 +453,11 @@ class TestCommentUpdatedEvent:
         mock_sm = MagicMock()
 
         with patch("poker.webhook.get_config", return_value={
-                "agent": {"login": "qwen", "mention": "@qwen"},
+                "agent": {"login": "planner", "mention": "@planner"},
                 "acp": {"command": ["kimi", "acp"]},
                 "youtrack": {"base_url": "http://localhost:8080", "token": "perm-test"},
                 "projects": {"PRI": str(tmp_project)},
             }), \
-             patch("poker.webhook.load_project_poker_config", return_value={
-                 "roles": {
-                     "planner": {"skills": ["youtrack", "planner"], "agent": {"login": "qwen"}},
-                     "executor": {"skills": ["youtrack", "coder"], "agent": {"login": "qwen"}},
-                     "reviewer": {"skills": ["youtrack", "reviewer"], "agent": {"login": "alice"}},
-                 }
-             }), \
              patch("poker.webhook.enqueue_event", return_value=1), \
              patch("poker.webhook.start_queue_worker"), \
              patch("poker.main.get_acp_from_app_state", return_value=(mock_acp, mock_sm)):
@@ -499,8 +465,8 @@ class TestCommentUpdatedEvent:
 
             payload = _sample_payload(
                 event="commentUpdated",
-                comment_text="@qwen I'm handling this",
-                author_login="qwen",
+                comment_text="@planner I'm handling this",
+                author_login="planner",
                 issue_id="PRI-400",
             )
             resp = client.post("/webhook/youtrack", json=payload)
@@ -534,18 +500,11 @@ class TestCommentUpdatedEvent:
         mock_sm = MagicMock()
 
         with patch("poker.webhook.get_config", return_value={
-                "agent": {"login": "qwen", "mention": "@qwen"},
+                "agent": {"login": "planner", "mention": "@planner"},
                 "acp": {"command": ["kimi", "acp"]},
                 "youtrack": {"base_url": "http://localhost:8080", "token": "perm-test"},
                 "projects": {"PRI": str(tmp_project)},
             }), \
-             patch("poker.webhook.load_project_poker_config", return_value={
-                 "roles": {
-                     "planner": {"skills": ["youtrack", "planner"], "agent": {"login": "qwen"}},
-                     "executor": {"skills": ["youtrack", "coder"], "agent": {"login": "qwen"}},
-                     "reviewer": {"skills": ["youtrack", "reviewer"], "agent": {"login": "alice"}},
-                 }
-             }), \
              patch("poker.webhook.enqueue_event", return_value=1), \
              patch("poker.webhook.start_queue_worker") as mock_worker, \
              patch("poker.main.get_acp_from_app_state", return_value=(mock_acp, mock_sm)):
@@ -553,7 +512,7 @@ class TestCommentUpdatedEvent:
 
             payload = _sample_payload(
                 event="commentUpdated",
-                comment_text="@qwen updated this",
+                comment_text="@planner updated this",
                 issue_id="PRI-600",
             )
             resp = client.post("/webhook/youtrack", json=payload)
