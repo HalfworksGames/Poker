@@ -25,7 +25,8 @@ class ACPClient:
     def __init__(self, command: list[str]) -> None:
         """Create the client. *command* is the subprocess command to launch Kimi in ACP mode."""
         self._command = command
-        self._process: subprocess.Process | None = None
+        self._process: asyncio.subprocess.Process | None = None
+
         self._acp_session_id: str | None = None
         self._write_loop: asyncio.AbstractEventLoop | None = None
         self._request_id: int = 0
