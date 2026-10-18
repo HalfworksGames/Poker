@@ -57,7 +57,7 @@ def client(tmp_project):
          patch("poker.webhook.load_project_poker_config") as mock_poker_config, \
          patch("poker.webhook.enqueue_event") as mock_enqueue, \
          patch("poker.webhook.start_queue_worker") as mock_worker, \
-         patch("poker.main.get_acp_from_app_state", return_value=(mock_acp, mock_sm)):
+         patch("poker.main.get_acp_from_app_state", return_value=mock_sm):
 
         mock_config.return_value = {
             "acp": {"command": ["kimi", "acp"]},

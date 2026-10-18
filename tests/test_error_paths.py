@@ -66,7 +66,7 @@ def _make_app_for_webhook(tmp_project):
     mock_config_p = patch("poker.webhook.get_config", return_value=base_config)
     mock_enqueue_p = patch("poker.webhook.enqueue_event", return_value=1)
     mock_worker_p = patch("poker.webhook.start_queue_worker")
-    mock_acp_p = patch("poker.main.get_acp_from_app_state", return_value=(mock_acp, mock_sm))
+    mock_acp_p = patch("poker.main.get_acp_from_app_state", return_value=mock_sm)
 
     return app, {
         "config": mock_config_p,
@@ -339,6 +339,57 @@ class TestACPErrorPaths:
         result = asyncio.run(_coro())
         assert result is True
 
+    @pytest.mark.asyncio
+    async def test_initialize_injects_token_as_env_var(self):
+        """When a token is provided, initialize() must set YOUTRACK_AGENT_TOKEN in the subprocess env."""
+        acp = ACPClient(
+            ["kimi", "acp"],
+            agent_login="test-agent",
+            token="secret-token-123",
+        )
+        mock_process = MagicMock()
+        mock_process.stdin = MagicMock()
+        mock_process.stdout = MagicMock()
+        mock_process.stdin.write = MagicMock()
+        mock_process.stdin.drain = AsyncMock()
+
+        async def mock_request(method, params=None):
+            if method == "initialize":
+                return {"protocolVersion": 1}
+            return {}
+
+        with patch("asyncio.create_subprocess_exec", return_value=mock_process) as mock_exec, \
+             patch.object(acp, "_request", side_effect=mock_request):
+            await acp.initialize()
+
+        # Verify create_subprocess_exec was called with env containing the token
+        mock_exec.assert_called_once()
+        call_kwargs = mock_exec.call_args
+        env = call_kwargs.kwargs.get("env", {})
+        assert env.get("YOUTRACK_AGENT_TOKEN") == "secret-token-123"
+
+    @pytest.mark.asyncio
+    async def test_initialize_without_token_does_not_set_env_var(self):
+        """When no token is provided, YOUTRACK_AGENT_TOKEN must not be set."""
+        acp = ACPClient(["kimi", "acp"])
+        mock_process = MagicMock()
+        mock_process.stdin = MagicMock()
+        mock_process.stdout = MagicMock()
+        mock_process.stdin.write = MagicMock()
+        mock_process.stdin.drain = AsyncMock()
+
+        async def mock_request(method, params=None):
+            if method == "initialize":
+                return {"protocolVersion": 1}
+            return {}
+
+        with patch("asyncio.create_subprocess_exec", return_value=mock_process) as mock_exec, \
+             patch.object(acp, "_request", side_effect=mock_request):
+            await acp.initialize()
+
+        env = mock_exec.call_args.kwargs.get("env", {})
+        assert "YOUTRACK_AGENT_TOKEN" not in env
+
 
 # ---------------------------------------------------------------------------
 # commentUpdated Event Tests
@@ -362,7 +413,7 @@ class TestCommentUpdatedEvent:
             }), \
              patch("poker.webhook.enqueue_event", return_value=1), \
              patch("poker.webhook.start_queue_worker"), \
-             patch("poker.main.get_acp_from_app_state", return_value=(mock_acp, mock_sm)):
+             patch("poker.main.get_acp_from_app_state", return_value=mock_sm):
             client = TestClient(app)
 
             payload = _sample_payload(
@@ -391,7 +442,7 @@ class TestCommentUpdatedEvent:
             }), \
              patch("poker.webhook.enqueue_event", return_value=1) as mock_enqueue, \
              patch("poker.webhook.start_queue_worker") as mock_worker, \
-             patch("poker.main.get_acp_from_app_state", return_value=(mock_acp, mock_sm)):
+             patch("poker.main.get_acp_from_app_state", return_value=mock_sm):
             client = TestClient(app)
 
             payload = _sample_payload(
@@ -446,7 +497,7 @@ class TestCommentUpdatedEvent:
             }), \
              patch("poker.webhook.enqueue_event", return_value=1), \
              patch("poker.webhook.start_queue_worker"), \
-             patch("poker.main.get_acp_from_app_state", return_value=(mock_acp, mock_sm)):
+             patch("poker.main.get_acp_from_app_state", return_value=mock_sm):
             client = TestClient(app)
 
             payload = _sample_payload(
@@ -495,7 +546,7 @@ class TestCommentUpdatedEvent:
             }), \
              patch("poker.webhook.enqueue_event", return_value=1), \
              patch("poker.webhook.start_queue_worker") as mock_worker, \
-             patch("poker.main.get_acp_from_app_state", return_value=(mock_acp, mock_sm)):
+             patch("poker.main.get_acp_from_app_state", return_value=mock_sm):
             client = TestClient(app)
 
             payload = _sample_payload(

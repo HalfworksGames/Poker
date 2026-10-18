@@ -28,6 +28,16 @@ def tmp_project(tmp_path: Path) -> Path:
         "projects": {"PRI": str(tmp_path)},
     }
     (tmp_path / "config.json").write_text(json.dumps(config))
+
+    # .poker.user.json with agent tokens (used by per-role ACP clients)
+    user_config = {
+        "agents": [
+            {"login": "planner", "token": "perm-planner-token"},
+            {"login": "executor", "token": "perm-executor-token"},
+            {"login": "alice", "token": "perm-alice-token"},
+        ]
+    }
+    (tmp_path / ".poker.user.json").write_text(json.dumps(user_config))
     return tmp_path
 
 

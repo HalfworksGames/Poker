@@ -33,18 +33,21 @@ def _check_sqlite_health() -> dict:
 
 
 def _check_acp_health() -> dict:
-    """Verify the ACP client and its subprocess are healthy."""
-    from .acp import acp_client
+    """Verify the ACP session manager and its role clients are healthy."""
+    from .acp import acp_session_manager
 
-    if acp_client is None:
+    if acp_session_manager is None:
         return {"status": "uninitialised"}
 
-    process = acp_client._process
-    if process is None:
-        return {"status": "error", "detail": "no subprocess"}
-
-    if process.returncode is not None:
-        return {"status": "error", "detail": f"subprocess exited with code {process.returncode}"}
+    for role_name, client in acp_session_manager.role_clients.items():
+        process = client._process
+        if process is None:
+            return {"status": "error", "detail": f"no subprocess for role '{role_name}'"}
+        if process.returncode is not None:
+            return {
+                "status": "error",
+                "detail": f"subprocess for role '{role_name}' exited with code {process.returncode}",
+            }
 
     return {"status": "ok"}
 

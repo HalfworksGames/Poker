@@ -84,9 +84,9 @@ class TestCheckFunctions:
         assert result["status"] == "ok"
 
     def test_check_acp_health_without_init(self):
-        """Without init_acp(), acp_client is None."""
-        from poker.acp import acp_client
+        """Without init_acp(), acp_session_manager is None."""
+        from poker.acp.session_manager import acp_session_manager
 
-        if acp_client is None:
+        if acp_session_manager is None:
             result = _check_acp_health()
             assert result["status"] == "uninitialised"

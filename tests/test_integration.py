@@ -35,6 +35,8 @@ def _make_mock_acp():
     """Create a minimally-mocked ACPClient with all async methods stubbed."""
     acp = ACPClient.__new__(ACPClient)
     acp._command = ["kimi", "acp"]
+    acp._agent_login = None
+    acp._token = None
     acp._process = None
     acp._acp_session_id = "session_test_001"
     acp._write_loop = None
@@ -56,11 +58,12 @@ def _make_mock_acp():
     return acp
 
 
-def _make_mock_sm(db_path: Path) -> SessionManager:
-    """Create a SessionManager pointing at *db_path* with no ACP client attached."""
+def _make_mock_sm(db_path: Path, mock_acp: ACPClient) -> SessionManager:
+    """Create a SessionManager pointing at *db_path* with per-role ACP clients."""
     sm = SessionManager.__new__(SessionManager)
     sm.db_path = db_path
     sm.active_sessions = {}
+    sm.role_clients = {"planner": mock_acp, "executor": mock_acp, "reviewer": mock_acp}
     sm._session_lock = asyncio.Lock()
     return sm
 
@@ -73,7 +76,7 @@ def integration_app(tmp_project, db_path):
     contains references to the patchers so the caller can inspect call history.
     """
     real_acp = _make_mock_acp()
-    real_sm = _make_mock_sm(db_path)
+    real_sm = _make_mock_sm(db_path, real_acp)
     global _sess_counter
     _sess_counter = count(1)
 
@@ -83,11 +86,10 @@ def integration_app(tmp_project, db_path):
     import poker.webhook as webhook_mod
 
     with patch.object(persistence_mod, "DB_PATH", db_path), \
-         patch.object(sm_mod, "acp_client", real_acp), \
          patch.object(sm_mod, "acp_session_manager", real_sm), \
          patch("poker.config.load_config") as mock_config, \
          patch.object(webhook_mod, "start_queue_worker") as mock_worker, \
-         patch("poker.main.get_acp_from_app_state", return_value=(real_acp, real_sm)):
+         patch("poker.main.get_acp_from_app_state", return_value=real_sm):
 
         mock_config.return_value = {
             "acp": {"command": ["kimi", "acp"]},
@@ -107,6 +109,7 @@ def integration_app(tmp_project, db_path):
             "acp": real_acp,
             "session_manager": real_sm,
             "db_path": db_path,
+            "role_clients": real_sm.role_clients,
         }
 
 
@@ -132,10 +135,10 @@ def _payload(event="commentAdded", comment_text="", author_login="bob",
     }
 
 
-async def _drain(project_id: str, acp, session_manager):
+async def _drain(project_id: str, session_manager):
     """Drain the queue for *project_id* with ACP dependencies injected."""
     from poker.queue import drain_queue
-    await drain_queue(project_id, acp_client=acp, acp_session_manager=session_manager)
+    await drain_queue(project_id, acp_session_manager=session_manager)
 
 
 # ---------------------------------------------------------------------------
@@ -183,7 +186,7 @@ class TestGoldenPath:
             await db.close()
 
         # --- Step 3: Drain the queue (this calls run_agent → ACP) ---
-        await _drain("PRI", mocks["acp"], mocks["session_manager"])
+        await _drain("PRI", mocks["session_manager"])
 
         # --- Step 4: Verify queue item status changed ---
         db = await aiosqlite.connect(str(mocks["db_path"]))
@@ -253,7 +256,7 @@ class TestMultipleTickets:
         assert resp2.json()["status"] == "queued"
 
         # Drain both
-        await _drain("PRI", mocks["acp"], mocks["session_manager"])
+        await _drain("PRI", mocks["session_manager"])
 
         # Two different tickets → two sessions in DB
         db = await aiosqlite.connect(str(mocks["db_path"]))
@@ -304,7 +307,7 @@ class TestSessionReuse:
         ))
 
         # Drain both queue items
-        await _drain("PRI", mocks["acp"], mocks["session_manager"])
+        await _drain("PRI", mocks["session_manager"])
 
         # Session is reused — create_session called twice (once to create,
         # once to load the existing session), two prompts sent.
@@ -424,7 +427,7 @@ class TestQueuePersistence:
             await db.close()
 
         # Drain all
-        await _drain("PRI", mocks["acp"], mocks["session_manager"])
+        await _drain("PRI", mocks["session_manager"])
 
         # All should be completed
         db = await aiosqlite.connect(str(mocks["db_path"]))

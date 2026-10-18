@@ -18,7 +18,6 @@ from .roles import resolve_agent_role
 from .queue import start_queue_worker
 
 if TYPE_CHECKING:
-    from .acp.client import ACPClient
     from .acp.session_manager import SessionManager
 
 logger = get_logger("poker.webhook")
@@ -159,8 +158,8 @@ async def handle_youtrack_webhook(request: Request):
 
     if queued_roles:
         # Resolve ACP dependencies via DI and pass them to the queue worker.
-        acp_client, acp_session_manager = get_acp_dependencies()
-        asyncio.create_task(start_queue_worker(project_id, acp_client, acp_session_manager))
+        acp_session_manager = get_acp_dependencies()
+        asyncio.create_task(start_queue_worker(project_id, acp_session_manager=acp_session_manager))
 
     return JSONResponse(content={
         "status": "queued" if queued_roles else "ignored",
@@ -172,8 +171,8 @@ async def handle_youtrack_webhook(request: Request):
     })
 
 
-def get_acp_dependencies() -> tuple["ACPClient", "SessionManager"]:
-    """FastAPI dependency that resolves ACP client and session manager.
+def get_acp_dependencies() -> "SessionManager":
+    """FastAPI dependency that resolves the ACP session manager.
 
     Imported lazily inside ``handle_youtrack_webhook`` to avoid circular
     imports (main.py → webhook.py → main.py).

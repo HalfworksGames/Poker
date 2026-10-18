@@ -22,9 +22,24 @@ class ACPClient:
     _SESSION_LOAD  = "session/load"
     _PROMPT        = "session/prompt"
 
-    def __init__(self, command: list[str]) -> None:
-        """Create the client. *command* is the subprocess command to launch Kimi in ACP mode."""
+    def __init__(
+        self,
+        command: list[str],
+        *,
+        agent_login: str | None = None,
+        token: str | None = None,
+    ) -> None:
+        """Create the client.
+
+        *command* is the subprocess command to launch Kimi in ACP mode.
+        *agent_login* identifies which agent this client represents.
+        *token* is the YouTrack auth token — when provided, it is injected
+        as the ``YOUTRACK_AGENT_TOKEN`` environment variable so Kimi
+        authenticates as this agent.
+        """
         self._command = command
+        self._agent_login = agent_login
+        self._token = token
         self._process: asyncio.subprocess.Process | None = None
 
         self._acp_session_id: str | None = None
@@ -37,11 +52,24 @@ class ACPClient:
     # -- lifecycle ----------------------------------------------------------
 
     async def initialize(self) -> None:
-        """Start the subprocess and perform the JSON-RPC initialisation handshake."""
+        """Start the subprocess and perform the JSON-RPC initialisation handshake.
+
+        When a *token* was provided at construction time, the environment
+        variable ``YOUTRACK_AGENT_TOKEN`` is injected so the Kimi subprocess
+        authenticates as the correct agent.
+        """
+        import os
+
+        env = {**os.environ}
+        if self._token:
+            env["YOUTRACK_AGENT_TOKEN"] = self._token
+
         self._process = await asyncio.create_subprocess_exec(
             *self._command,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=env,
         )
         assert self._process.stdin is not None
         assert self._process.stdout is not None
@@ -146,6 +174,10 @@ class ACPClient:
         return response
 
     # -- public API ---------------------------------------------------------
+
+    @property
+    def agent_login(self) -> str | None:
+        return self._agent_login
 
     @property
     def acp_session_id(self) -> str | None:

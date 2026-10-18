@@ -13,7 +13,6 @@ from .persistence import (
 from .locks import _get_lock_manager
 
 if TYPE_CHECKING:
-    from .acp.client import ACPClient
     from .acp.session_manager import SessionManager
 
 logger = get_logger("poker.queue")
@@ -33,7 +32,6 @@ async def _get_worker_spawn_lock() -> asyncio.Lock:
 
 async def drain_queue(
     project_id: str,
-    acp_client: "ACPClient | None" = None,
     acp_session_manager: "SessionManager | None" = None,
 ) -> None:
     """Drain pending events for a project in FIFO order.
@@ -41,9 +39,9 @@ async def drain_queue(
     Runs the queue-worker loop for *project_id*: dequeues each pending event,
     runs the agent, and updates the queue status before moving to the next.
 
-    *acp_client* and *acp_session_manager* are optional dependency-injection
-    parameters.  When not provided, ``run_agent`` falls back to the
-    application state / module-level globals.
+    *acp_session_manager* is an optional dependency-injection parameter.
+    When not provided, ``run_agent`` falls back to the application state /
+    module-level globals.
     """
     # Late import to avoid circular dependency with main.py
     from .main import run_agent
@@ -68,7 +66,6 @@ async def drain_queue(
                         prompt,
                         project_id,
                         ticket_role,
-                        acp_client=acp_client,
                         acp_session_manager=acp_session_manager,
                     )
                     await update_queue_status(queue_id, "completed")
@@ -102,7 +99,6 @@ async def recover_pending_queue() -> None:
 
 async def start_queue_worker(
     project_id: str,
-    acp_client: "ACPClient | None" = None,
     acp_session_manager: "SessionManager | None" = None,
 ) -> None:
     """Start (or re-use) a queue worker for the given project.
@@ -110,16 +106,16 @@ async def start_queue_worker(
     If a worker is already running for this project this call is a no-op
     — the existing loop will pick up new items on its next dequeue check.
 
-    Accepts optional *acp_client* and *acp_session_manager* for dependency
-    injection.  The dependencies are passed explicitly to ``drain_queue``
-    (running in a background task).
+    Accepts an optional *acp_session_manager* for dependency injection.
+    The dependency is passed explicitly to ``drain_queue`` (running in a
+    background task).
     """
     async with await _get_worker_spawn_lock():
         if project_id in _queue_workers:
             logger.info("Worker already running for project '%s'", project_id)
             return
         task = asyncio.create_task(
-            drain_queue(project_id, acp_client=acp_client, acp_session_manager=acp_session_manager)
+            drain_queue(project_id, acp_session_manager=acp_session_manager)
         )
         _queue_workers[project_id] = task
         logger.info("Started queue worker task for project '%s' (task=%s)", project_id, task.get_name())
