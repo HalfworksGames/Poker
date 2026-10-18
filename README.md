@@ -99,10 +99,31 @@ Create `.poker.user.json` inside each project directory to store secrets (gitign
 {
   "youtrack": {
     "base_url": "http://localhost:8080",
-    "token": "perm-your-token-here"
-  }
+    "auth": {
+      "header": "X-YouTrack-Token",
+      "token": "your-webhook-secret"
+    }
+  },
+  "agents": [
+    {
+      "login": "planner",
+      "token": "perm-your-agent-token-here"
+    },
+    {
+      "login": "coder",
+      "token": "perm-your-agent-token-here"
+    }
+  ]
 }
 ```
+
+| Field | Description |
+|-------|-------------|
+| `youtrack.base_url` | YouTrack instance URL (also used for health checks). |
+| `youtrack.auth.header` | HTTP header name carrying the webhook secret. Default: `X-YouTrack-Token`. |
+| `youtrack.auth.token` | The shared secret that must match YouTrack's **Webhook Token** field (set in YouTrack → Project Settings → Apps → Webhook Triggers). |
+| `agents[].login` | YouTrack login of the agent. Must match `roles.<name>.agent.login` in `.poker.json`. |
+| `agents[].token` | YouTrack auth token for this agent. Injected as `YOUTRACK_AGENT_TOKEN` into the agent's subprocess environment. |
 
 > [!IMPORTANT]
 > Add `.poker.user.json` to `.gitignore` — it contains sensitive credentials.
@@ -130,7 +151,6 @@ Both YouTrack and Poker support a shared secret to authenticate webhook requests
    {
      "youtrack": {
        "base_url": "http://localhost:8080",
-       "token": "perm-your-token-here",
        "auth": {
          "header": "X-YouTrack-Token",
          "token": "your-shared-secret-here"
@@ -177,6 +197,30 @@ docker run -d --name youtrack --add-host host.docker.internal:host-gateway [addi
 > sudo firewall-cmd --permanent --zone=public --add-port=9000/tcp
 > sudo firewall-cmd --reload
 > ```
+
+### Step 4: Configure Agent Authentication (MCP)
+
+Each agent authenticates to YouTrack using its own token. Poker injects the token into the agent's subprocess environment at spawn time.
+
+1. **In Kimi Code MCP configuration** (`~/.config/kimi/mcp.json` or equivalent), configure the YouTrack MCP server to read the token from an environment variable instead of a hardcoded value:
+
+   ```json
+   {
+     "mcpServers": {
+       "youtrack": {
+         "transport": "http",
+         "url": "http://localhost:8080/mcp",
+         "bearerTokenEnvVar": "YOUTRACK_AGENT_TOKEN"
+       }
+     }
+   }
+   ```
+
+   The `bearerTokenEnvVar` setting tells Kimi to look for the YouTrack auth token in the `YOUTRACK_AGENT_TOKEN` environment variable at process startup.
+
+2. **In `.poker.user.json`**, provide the auth token for each agent (see the **Per-project Secrets** section above). Poker injects `YOUTRACK_AGENT_TOKEN=<token>` into the subprocess environment when spawning each agent.
+
+This setup ensures each agent authenticates as itself when communicating with YouTrack, rather than sharing a single identity.
 
 
 ---

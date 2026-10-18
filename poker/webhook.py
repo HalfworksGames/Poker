@@ -121,11 +121,16 @@ async def handle_youtrack_webhook(request: Request):
     agent_logins = list(agent_logins)
 
     # Scan for @<agent_login> mentions (case-insensitive word-boundary match)
-    mentioned_logins = set()
+    # Use list + seen set to preserve mention order (first occurrence wins)
+    mentioned_logins: list[str] = []
+    seen_logins: set[str] = set()
     if agent_logins:
         for login in agent_logins:
             if re.search(rf'@{re.escape(login)}\b', comment_text, re.IGNORECASE):
-                mentioned_logins.add(login)
+                lower = login.lower()
+                if lower not in seen_logins:
+                    seen_logins.add(lower)
+                    mentioned_logins.append(login)
 
     if not mentioned_logins:
         return JSONResponse(content={"status": "ignored", "reason": "no agent mentioned", "event": event})
