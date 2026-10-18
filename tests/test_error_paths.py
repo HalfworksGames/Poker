@@ -38,7 +38,7 @@ def _make_db_conn(db_path):
 _DEFAULT_WEBHOOK_CONFIG = {
     "agent": {"login": "qwen", "mention": "@qwen"},
     "acp": {"command": ["kimi", "acp"]},
-    "youtrack": {"base_url": "http://localhost:8080", "token": "perm-test"},
+    "youtrack": {"base_url": "http://localhost:8080"},
 }
 
 _DEFAULT_POKER_CONFIG = {
@@ -357,7 +357,7 @@ class TestCommentUpdatedEvent:
         with patch("poker.webhook.get_config", return_value={
                 "agent": {"login": "planner", "mention": "@planner"},
                 "acp": {"command": ["kimi", "acp"]},
-                "youtrack": {"base_url": "http://localhost:8080", "token": "perm-test"},
+                "youtrack": {"base_url": "http://localhost:8080"},
                 "projects": {"PRI": str(tmp_project)},
             }), \
              patch("poker.webhook.enqueue_event", return_value=1), \
@@ -386,7 +386,7 @@ class TestCommentUpdatedEvent:
         with patch("poker.webhook.get_config", return_value={
                 "agent": {"login": "planner", "mention": "@planner"},
                 "acp": {"command": ["kimi", "acp"]},
-                "youtrack": {"base_url": "http://localhost:8080", "token": "perm-test"},
+                "youtrack": {"base_url": "http://localhost:8080"},
                 "projects": {"PRI": str(tmp_project)},
             }), \
              patch("poker.webhook.enqueue_event", return_value=1) as mock_enqueue, \
@@ -441,7 +441,7 @@ class TestCommentUpdatedEvent:
         with patch("poker.webhook.get_config", return_value={
                 "agent": {"login": "planner", "mention": "@planner"},
                 "acp": {"command": ["kimi", "acp"]},
-                "youtrack": {"base_url": "http://localhost:8080", "token": "perm-test"},
+                "youtrack": {"base_url": "http://localhost:8080"},
                 "projects": {"PRI": str(tmp_project)},
             }), \
              patch("poker.webhook.enqueue_event", return_value=1), \
@@ -490,7 +490,7 @@ class TestCommentUpdatedEvent:
         with patch("poker.webhook.get_config", return_value={
                 "agent": {"login": "planner", "mention": "@planner"},
                 "acp": {"command": ["kimi", "acp"]},
-                "youtrack": {"base_url": "http://localhost:8080", "token": "perm-test"},
+                "youtrack": {"base_url": "http://localhost:8080"},
                 "projects": {"PRI": str(tmp_project)},
             }), \
              patch("poker.webhook.enqueue_event", return_value=1), \

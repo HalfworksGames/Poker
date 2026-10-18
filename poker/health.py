@@ -50,32 +50,29 @@ def _check_acp_health() -> dict:
 
 
 async def _check_youtrack_health() -> dict:
-    """Verify YouTrack connectivity (lightweight — does not fetch issues)."""
+    """Verify YouTrack is reachable by probing the admin telemetry endpoint."""
     from .config import get_config
 
     config = get_config()
     yt_config = config.get("youtrack", {})
     base_url = yt_config.get("base_url")
-    token = yt_config.get("token")
 
-    if not base_url or not token:
-        return {"status": "unconfigured", "detail": "YouTrack base_url or token missing"}
+    if not base_url:
+        return {"status": "unconfigured", "detail": "YouTrack base_url missing"}
 
     import httpx
 
-    url = f"{base_url.rstrip('/')}/api/user/me"
-    headers = {
-        "Authorization": f"Bearer {token}",
-        "Accept": "application/json",
-    }
+    url = f"{base_url.rstrip('/')}/api/admin/telemetry"
     try:
         async with httpx.AsyncClient(timeout=5.0) as client:
-            resp = await client.get(url, headers=headers)
-            if resp.status_code == 200:
-                return {"status": "ok"}
+            resp = await client.get(url)
+            if resp.status_code == 401:
+                return {"status": "healthy"}
             return {"status": "error", "detail": f"HTTP {resp.status_code}"}
+    except httpx.TimeoutException:
+        return {"status": "unreachable", "detail": "Connection timed out"}
     except Exception as exc:
-        return {"status": "error", "detail": str(exc)}
+        return {"status": "unreachable", "detail": str(exc)}
 
 
 @_router.get("/health")

@@ -63,7 +63,6 @@ def client(tmp_project):
             "acp": {"command": ["kimi", "acp"]},
             "youtrack": {
                 "base_url": "http://localhost:8080",
-                "token": "perm-test",
                 "auth": {"header": "X-YouTrack-Token", "token": "test-webhook-secret"},
             },
             "agent": {"login": "planner", "mention": "@planner"},

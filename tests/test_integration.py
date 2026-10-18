@@ -91,7 +91,7 @@ def integration_app(tmp_project, db_path):
 
         mock_config.return_value = {
             "acp": {"command": ["kimi", "acp"]},
-            "youtrack": {"base_url": "http://localhost:8080", "token": "perm-test"},
+            "youtrack": {"base_url": "http://localhost:8080"},
             "projects": {"PRI": str(tmp_project)},
         }
 

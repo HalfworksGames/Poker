@@ -24,7 +24,7 @@ def tmp_project(tmp_path: Path) -> Path:
 
     config = {
         "acp": {"command": ["kimi", "acp"]},
-        "youtrack": {"base_url": "http://localhost:8080", "token": "perm-test"},
+        "youtrack": {"base_url": "http://localhost:8080"},
         "projects": {"PRI": str(tmp_path)},
     }
     (tmp_path / "config.json").write_text(json.dumps(config))
