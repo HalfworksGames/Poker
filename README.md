@@ -30,11 +30,11 @@ A lightweight webhook middleware that bridges **JetBrains YouTrack** and AI codi
 
 Poker dispatches events when a comment mentions an agent's YouTrack login:
 
-1. **Agent mention** — If a comment contains `@<agent_login>` (e.g. `@qwen`), an event is dispatched for the role that agent owns on that ticket.
+1. **Agent mention** — If a comment contains `@<agent_login>` (e.g. `@qwen`), an event is dispatched to that agent.
 2. **Multiple mentions** — Each `@<agent_login>` mention dispatches independently. `@qwen @alice` creates two separate events.
 3. **Loop prevention** — The comment author is never dispatched for their own mentions.
-4. **Session persistence:** Each `(project, ticket, role)` tuple maps to a persistent ACP session. Comments on the same ticket and role resume the same conversation.
-5. **Role-based sessions:** Each role on each ticket gets its own session. Mentioning `@qwen` on ticket PRJ-123 dispatches whichever role `qwen` owns (e.g., `planner`).
+4. **Session persistence:** Each `(project, ticket, agent)` tuple maps to a persistent ACP session. Comments on the same ticket and agent resume the same conversation.
+5. **Agent-based sessions:** Each agent on each ticket gets its own session. Mentioning `@qwen` on ticket PRJ-123 dispatches to `qwen`'s session.
 
 ---
 
@@ -64,32 +64,32 @@ Poker looks for the configuration file in the current working directory.
 
 ### Project Config (`.poker.json`)
 
-Create `.poker.json` inside each project directory to define roles, agent assignments, and skills:
+Create `.poker.json` inside each project directory to define agents and their skills:
 
 ```json
 {
-  "roles": {
-    "planner": {
-      "skills": ["youtrack", "planner"],
-      "agent": { "login": "planner" }
+  "agents": [
+    {
+      "login": "planner",
+      "skills": ["youtrack", "planner"]
     },
-    "coder": {
-      "skills": ["youtrack", "coder"],
-      "agent": { "login": "coder" }
+    {
+      "login": "coder",
+      "skills": ["youtrack", "coder"]
     },
-    "reviewer": {
-      "skills": ["youtrack", "reviewer"],
-      "agent": { "login": "reviewer" }
+    {
+      "login": "reviewer",
+      "skills": ["youtrack", "reviewer"]
     }
-  }
+  ]
 }
 ```
 
 | Field | Description |
 |-------|-------------|
-| `roles` | Map of role names to their configurations. |
-| `roles.<name>.skills` | List of skill names suggested to the agent. |
-| `roles.<name>.agent.login` | YouTrack `@login` of the agent that owns this role. Each login maps to exactly one role. |
+| `agents` | List of agent configurations. |
+| `agents[].login` | YouTrack `@login` of the agent. Each login maps to exactly one agent. |
+| `agents[].skills` | List of skill names suggested to the agent. |
 
 ### Per-project Secrets (`.poker.user.json`)
 
@@ -122,7 +122,7 @@ Create `.poker.user.json` inside each project directory to store secrets (gitign
 | `youtrack.base_url` | YouTrack instance URL (also used for health checks). |
 | `youtrack.auth.header` | HTTP header name carrying the webhook secret. Default: `X-YouTrack-Token`. |
 | `youtrack.auth.token` | The shared secret that must match YouTrack's **Webhook Token** field (set in YouTrack → Project Settings → Apps → Webhook Triggers). |
-| `agents[].login` | YouTrack login of the agent. Must match `roles.<name>.agent.login` in `.poker.json`. |
+| `agents[].login` | YouTrack login of the agent. Must match `agents[].login` in `.poker.json`. |
 | `agents[].token` | YouTrack auth token for this agent. Injected as `YOUTRACK_AGENT_TOKEN` into the agent's subprocess environment. |
 
 > [!IMPORTANT]

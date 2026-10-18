@@ -63,7 +63,7 @@ def _make_mock_sm(db_path: Path, mock_acp: ACPClient) -> SessionManager:
     sm = SessionManager.__new__(SessionManager)
     sm.db_path = db_path
     sm.active_sessions = {}
-    sm.role_clients = {"planner": mock_acp, "executor": mock_acp, "reviewer": mock_acp}
+    sm.agent_clients = {"planner": mock_acp, "executor": mock_acp, "alice": mock_acp}
     sm._session_lock = asyncio.Lock()
     return sm
 
@@ -109,7 +109,7 @@ def integration_app(tmp_project, db_path):
             "acp": real_acp,
             "session_manager": real_sm,
             "db_path": db_path,
-            "role_clients": real_sm.role_clients,
+            "role_clients": real_sm.agent_clients,
         }
 
 
@@ -166,13 +166,13 @@ class TestGoldenPath:
         data = resp.json()
         assert data["status"] == "queued"
         assert len(data["roles"]) == 1
-        assert data["roles"][0]["role"] == "reviewer"
+        assert data["roles"][0]["role"] == "alice"
 
         # --- Step 2: Verify queue item was created in DB ---
         db = await aiosqlite.connect(str(mocks["db_path"]))
         try:
             row = await db.execute(
-                "SELECT id, project_id, ticket_id, ticket_role, status FROM queue WHERE ticket_id = ?",
+                "SELECT id, project_id, ticket_id, agent_login, status FROM queue WHERE ticket_id = ?",
                 ("PRI-100",),
             )
             row = await row.fetchone()
@@ -180,7 +180,7 @@ class TestGoldenPath:
             queue_id, q_project, q_ticket, q_state, q_status = row
             assert q_project == "PRI"
             assert q_ticket == "PRI-100"
-            assert q_state == "reviewer"
+            assert q_state == "alice"
             assert q_status == "pending"
         finally:
             await db.close()
@@ -206,21 +206,21 @@ class TestGoldenPath:
         mocks["acp"].send_prompt.assert_called_once()
         prompt_arg = mocks["acp"].send_prompt.call_args[0][0]
         assert "@alice please fix the login bug" in prompt_arg
-        assert "Role:" in prompt_arg
-        assert "reviewer" in prompt_arg
+        assert "Agent:" in prompt_arg
+        assert "alice" in prompt_arg
 
         # --- Step 7: Verify session was persisted to DB ---
         db = await aiosqlite.connect(str(mocks["db_path"]))
         try:
             sess_row = await db.execute(
-                "SELECT project_id, ticket_id, ticket_role, acp_session_id FROM sessions WHERE ticket_id = ? AND ticket_role = ?",
-                ("PRI-100", "reviewer"),
+                "SELECT project_id, ticket_id, agent_login, acp_session_id FROM sessions WHERE ticket_id = ? AND agent_login = ?",
+                ("PRI-100", "alice"),
             )
             sess_row = await sess_row.fetchone()
             assert sess_row is not None, "Session was not persisted to DB"
             assert sess_row[0] == "PRI"
             assert sess_row[1] == "PRI-100"
-            assert sess_row[2] == "reviewer"
+            assert sess_row[2] == "alice"
             assert sess_row[3]  # non-empty acp_session_id
         finally:
             await db.close()
@@ -318,7 +318,7 @@ class TestSessionReuse:
         db = await aiosqlite.connect(str(mocks["db_path"]))
         try:
             sess_row = await db.execute(
-                "SELECT project_id, ticket_id, ticket_role, acp_session_id FROM sessions WHERE ticket_id = ? AND ticket_role = ?",
+                "SELECT project_id, ticket_id, agent_login, acp_session_id FROM sessions WHERE ticket_id = ? AND agent_login = ?",
                 ("PRI-400", "planner"),
             )
             sess_row = await sess_row.fetchone()
@@ -473,12 +473,12 @@ class TestMultipleMentions:
         db = await aiosqlite.connect(str(mocks["db_path"]))
         try:
             rows = await db.execute(
-                "SELECT ticket_role FROM queue WHERE ticket_id = 'PRI-700' ORDER BY ticket_role"
+                "SELECT agent_login FROM queue WHERE ticket_id = 'PRI-700' ORDER BY agent_login"
             )
             rows = await rows.fetchall()
             states = [r[0] for r in rows]
             assert len(states) == 2
-            assert "reviewer" in states
+            assert "alice" in states
             assert "planner" in states
         finally:
             await db.close()

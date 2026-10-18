@@ -14,11 +14,11 @@ import pytest
 def tmp_project(tmp_path: Path) -> Path:
     """Create a temporary directory that looks like a project with .poker.json and config.json."""
     poker = {
-        "roles": {
-            "planner": {"skills": ["youtrack", "planner"], "agent": {"login": "planner"}},
-            "executor": {"skills": ["youtrack", "coder"], "agent": {"login": "executor"}},
-            "reviewer": {"skills": ["youtrack", "coder"], "agent": {"login": "alice"}},
-        }
+        "agents": [
+            {"login": "planner", "skills": ["youtrack", "planner"]},
+            {"login": "executor", "skills": ["youtrack", "coder"]},
+            {"login": "alice", "skills": ["youtrack", "reviewer"]},
+        ]
     }
     (tmp_path / ".poker.json").write_text(json.dumps(poker))
 
@@ -63,11 +63,11 @@ def sample_db(db_path: Path) -> None:
         CREATE TABLE IF NOT EXISTS sessions (
             project_id     TEXT,
             ticket_id      TEXT,
-            ticket_role    TEXT,
+            agent_login    TEXT,
             acp_session_id TEXT PRIMARY KEY,
             created_at     TIMESTAMP,
             last_active_at TIMESTAMP,
-            UNIQUE(project_id, ticket_id, ticket_role)
+            UNIQUE(project_id, ticket_id, agent_login)
         )
         """
     )
@@ -77,7 +77,7 @@ def sample_db(db_path: Path) -> None:
             id           INTEGER PRIMARY KEY,
             project_id   TEXT,
             ticket_id    TEXT,
-            ticket_role  TEXT,
+            agent_login  TEXT,
             prompt       TEXT,
             status       TEXT CHECK(status IN ('pending', 'running', 'completed', 'failed')),
             enqueued_at  TIMESTAMP

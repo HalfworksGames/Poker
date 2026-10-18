@@ -70,10 +70,10 @@ def client(tmp_project):
         }
         # Default project config with auth enabled
         mock_poker_config.return_value = {
-            "roles": {
-                "planner": {"skills": ["youtrack", "planner"], "agent": {"login": "planner"}},
-                "reviewer": {"skills": ["youtrack", "reviewer"], "agent": {"login": "alice"}},
-            },
+            "agents": [
+                {"login": "planner", "skills": ["youtrack", "planner"]},
+                {"login": "alice", "skills": ["youtrack", "reviewer"]},
+            ],
             "youtrack": {
                 "auth": {"header": "X-YouTrack-Token", "token": "test-webhook-secret"},
             },
@@ -163,7 +163,7 @@ class TestAgentMentionRouting:
         data = resp.json()
         assert data["status"] == "queued"
         assert len(data["roles"]) == 1
-        assert data["roles"][0]["role"] == "reviewer"
+        assert data["roles"][0]["role"] == "alice"
 
     def test_mention_excludes_comment_author(self, client):
         """Alice should not be dispatched for her own @alice mentions."""
@@ -190,10 +190,9 @@ class TestAgentMentionRouting:
         import poker.webhook as webhook_mod
         with patch.object(webhook_mod, "load_project_poker_config") as mock_poker:
             mock_poker.return_value = {
-                "roles": {
-                    "planner": {"skills": ["youtrack"], "agent": {"login": "alice"}},
-                    "executor": {"skills": ["youtrack"], "agent": {"login": "alice"}},
-                }
+                "agents": [
+                    {"login": "alice", "skills": ["youtrack"]},
+                ]
             }
             resp = c.post("/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: WEBHOOK_SECRET})
             assert resp.status_code == 200
@@ -222,26 +221,26 @@ class TestEnqueueAndPrompt:
         data = resp.json()
         assert data["issue"] == "PRI-42"
         assert len(data["roles"]) == 1
-        assert data["roles"][0]["role"] == "reviewer"
+        assert data["roles"][0]["role"] == "alice"
 
         # Verify enqueue was called
         mocks["enqueue"].assert_called_once()
         call_args = mocks["enqueue"].call_args
         assert call_args[0][0] == "PRI"
         assert call_args[0][1] == "PRI-42"
-        # 3rd positional = ticket_role
-        assert call_args[0][2] == "reviewer"
+        # 3rd positional = agent_login
+        assert call_args[0][2] == "alice"
         # 4th positional = prompt text
         assert isinstance(call_args[0][3], str)
         assert call_args[0][4] == "pending"
 
-    def test_prompt_contains_role(self, client):
+    def test_prompt_contains_agent(self, client):
         c, mocks = client
         payload = _sample_payload(comment_text="@alice fix it", author_login="bob")
         resp = c.post("/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: WEBHOOK_SECRET})
 
         prompt = mocks["enqueue"].call_args[0][3]
-        assert "reviewer" in prompt
+        assert "alice" in prompt
 
     def test_prompt_contains_mention_context(self, client):
         c, mocks = client
@@ -343,9 +342,9 @@ class TestWebhookAuthentication:
         c, mocks = client
         # Override project config to have no auth
         mocks["poker_config"].return_value = {
-            "roles": {
-                "planner": {"skills": ["youtrack", "planner"], "agent": {"login": "planner"}},
-            },
+            "agents": [
+                {"login": "planner", "skills": ["youtrack", "planner"]},
+            ],
         }
         payload = _sample_payload(comment_text="@planner go")
         resp = c.post("/webhook/youtrack", json=payload)
@@ -361,19 +360,21 @@ class TestConfigValidation:
 
     def test_duplicate_agent_logins_returns_400(self, client, tmp_project):
         """A .poker.json with duplicate agent logins should be rejected by
-        validate_agent_roles, causing load_project_poker_config to return None
+        validate_agents, causing load_project_poker_config to return None
         and the webhook to return 400."""
         c, mocks = client
 
-        # Write a config with duplicate logins (planner and executor both map to "dup")
+        # Write a config with duplicate logins — also remove .poker.user.json
+        # so the merge doesn't restore valid agents (lists are replaced, not merged).
         broken_config = {
-            "roles": {
-                "planner": {"skills": ["youtrack"], "agent": {"login": "dup"}},
-                "executor": {"skills": ["youtrack"], "agent": {"login": "dup"}},
-                "reviewer": {"skills": ["youtrack"], "agent": {"login": "alice"}},
-            }
+            "agents": [
+                {"login": "dup", "skills": ["youtrack"]},
+                {"login": "Dup", "skills": ["youtrack"]},
+                {"login": "alice", "skills": ["youtrack"]},
+            ]
         }
         (tmp_project / ".poker.json").write_text(json.dumps(broken_config))
+        (tmp_project / ".poker.user.json").unlink(missing_ok=True)
 
         # Clear the lru_cache and override the fixture mock so the real
         # function reads the broken file from disk.

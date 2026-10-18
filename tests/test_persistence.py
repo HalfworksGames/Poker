@@ -43,7 +43,7 @@ class TestSchemaCreation:
             cursor = await conn.execute("PRAGMA table_info(sessions)")
             rows = await cursor.fetchall()
             columns = [row[1] for row in rows]
-            expected = {"project_id", "ticket_id", "ticket_role", "acp_session_id", "created_at", "last_active_at"}
+            expected = {"project_id", "ticket_id", "agent_login", "acp_session_id", "created_at", "last_active_at"}
             assert expected.issubset(set(columns)), f"Missing columns: {expected - set(columns)}"
         finally:
             p.DB_PATH = original
@@ -60,7 +60,7 @@ class TestSchemaCreation:
             cursor = await conn.execute("PRAGMA table_info(queue)")
             rows = await cursor.fetchall()
             columns = [row[1] for row in rows]
-            expected = {"id", "project_id", "ticket_id", "ticket_role", "prompt", "status", "enqueued_at"}
+            expected = {"id", "project_id", "ticket_id", "agent_login", "prompt", "status", "enqueued_at"}
             assert expected.issubset(set(columns))
         finally:
             p.DB_PATH = original
@@ -104,11 +104,11 @@ class TestSessionCRUD:
         p.DB_PATH = db_path
 
         try:
-            first = await p.get_or_create_session("PRI", "PRI-200", "reviewer", "sess_existing")
+            first = await p.get_or_create_session("PRI", "PRI-200", "alice", "sess_existing")
             assert first == "sess_existing"
 
             # Call again — INSERT OR IGNORE preserves the original acp_session_id
-            second = await p.get_or_create_session("PRI", "PRI-200", "reviewer", "sess_overwrite")
+            second = await p.get_or_create_session("PRI", "PRI-200", "alice", "sess_overwrite")
             assert second == "sess_existing"
         finally:
             p.DB_PATH = original
@@ -155,7 +155,7 @@ class TestSessionCRUD:
             # Should still have exactly one row for this tuple, with original acp_session_id
             conn = sqlite3.connect(str(db_path))
             count = conn.execute(
-                "SELECT COUNT(*) FROM sessions WHERE project_id='PRI' AND ticket_id='PRI-400' AND ticket_role='planner'"
+                "SELECT COUNT(*) FROM sessions WHERE project_id='PRI' AND ticket_id='PRI-400' AND agent_login='planner'"
             ).fetchone()[0]
             conn.close()
             assert count == 1
@@ -212,7 +212,7 @@ class TestQueueCRUD:
             assert row is not None
             assert row[1] == "PRI"
             assert row[2] == "PRI-600"
-            # row[4] = prompt (5 columns: id, project_id, ticket_id, ticket_role, prompt)
+            # row[4] = prompt (5 columns: id, project_id, ticket_id, agent_login, prompt)
             assert row[4] == "first"
         finally:
             p.DB_PATH = original
@@ -293,7 +293,7 @@ class TestQueueCRUD:
         try:
             await p.enqueue_event("PRI", "PRI-800", "planner", "p1")
             await p.enqueue_event("PRI", "PRI-801", "executor", "p2")
-            qid = await p.enqueue_event("PRI", "PRI-802", "reviewer", "f1")
+            qid = await p.enqueue_event("PRI", "PRI-802", "alice", "f1")
 
             await p.update_queue_status(qid, "failed")
 

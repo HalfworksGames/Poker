@@ -57,7 +57,7 @@ async def drain_queue(
                 row = await dequeue_next_event(project_id)
                 if row is None:
                     break
-                queue_id, evt_project_id, ticket_id, ticket_role, prompt = row
+                queue_id, evt_project_id, ticket_id, agent_login, prompt = row
                 logger.info("Processing queue item %s for %s", queue_id, ticket_id)
 
                 try:
@@ -65,7 +65,7 @@ async def drain_queue(
                         ticket_id,
                         prompt,
                         project_id,
-                        ticket_role,
+                        agent_login,
                         acp_session_manager=acp_session_manager,
                     )
                     await update_queue_status(queue_id, "completed")

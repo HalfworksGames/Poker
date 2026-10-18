@@ -20,18 +20,18 @@ CREATE TABLE IF NOT EXISTS sessions (
     id             INTEGER PRIMARY KEY,
     project_id     TEXT,
     ticket_id      TEXT,
-    ticket_role    TEXT,
+    agent_login    TEXT,
     acp_session_id TEXT,
     created_at     TIMESTAMP,
     last_active_at TIMESTAMP,
-    UNIQUE(project_id, ticket_id, ticket_role)
+    UNIQUE(project_id, ticket_id, agent_login)
 );
 
 CREATE TABLE IF NOT EXISTS queue (
     id           INTEGER PRIMARY KEY,
     project_id   TEXT,
     ticket_id    TEXT,
-    ticket_role  TEXT,
+    agent_login  TEXT,
     prompt       TEXT,
     status       TEXT CHECK(status IN ('pending', 'running', 'completed', 'failed')),
     enqueued_at  TIMESTAMP
@@ -92,7 +92,7 @@ async def close_db() -> None:
         _db_conn = None
 
 
-async def get_or_create_session(project_id: str, ticket_id: str, role: str, acp_session_id: str) -> str:
+async def get_or_create_session(project_id: str, ticket_id: str, agent_login: str, acp_session_id: str) -> str:
     """Persist (or update) a session's last-active timestamp and return its ID.
 
     Uses INSERT OR IGNORE + UPDATE to preserve created_at and acp_session_id
@@ -104,63 +104,63 @@ async def get_or_create_session(project_id: str, ticket_id: str, role: str, acp_
     conn = await _ensure_db()
     try:
         await conn.execute(
-            "INSERT OR IGNORE INTO sessions (project_id, ticket_id, ticket_role, acp_session_id, created_at, last_active_at) VALUES (?, ?, ?, ?, ?, ?)",
-            (project_id, ticket_id, role, acp_session_id, ts, ts),
+            "INSERT OR IGNORE INTO sessions (project_id, ticket_id, agent_login, acp_session_id, created_at, last_active_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (project_id, ticket_id, agent_login, acp_session_id, ts, ts),
         )
 
         await conn.execute(
-            "UPDATE sessions SET last_active_at = ? WHERE project_id = ? AND ticket_id = ? AND ticket_role = ?",
-            (ts, project_id, ticket_id, role),
+            "UPDATE sessions SET last_active_at = ? WHERE project_id = ? AND ticket_id = ? AND agent_login = ?",
+            (ts, project_id, ticket_id, agent_login),
         )
         await conn.commit()
         cur = await conn.execute(
-            "SELECT acp_session_id FROM sessions WHERE project_id = ? AND ticket_id = ? AND ticket_role = ?",
-            (project_id, ticket_id, role),
+            "SELECT acp_session_id FROM sessions WHERE project_id = ? AND ticket_id = ? AND agent_login = ?",
+            (project_id, ticket_id, agent_login),
         )
         row = await cur.fetchone()
     except Exception:
-        logger.exception("Failed to persist session for %s (%s/%s)", ticket_id, project_id, role)
+        logger.exception("Failed to persist session for %s (%s/%s)", ticket_id, project_id, agent_login)
         row = None
     return row[0] if row else acp_session_id
 
 
-async def get_existing_session(project_id: str, ticket_id: str, role: str) -> str | None:
+async def get_existing_session(project_id: str, ticket_id: str, agent_login: str) -> str | None:
     """Return the persisted *acp_session_id* for the tuple, or *None*."""
     conn = await _ensure_db()
     try:
         cur = await conn.execute(
-            "SELECT acp_session_id FROM sessions WHERE project_id = ? AND ticket_id = ? AND ticket_role = ?",
-            (project_id, ticket_id, role),
+            "SELECT acp_session_id FROM sessions WHERE project_id = ? AND ticket_id = ? AND agent_login = ?",
+            (project_id, ticket_id, agent_login),
         )
         row = await cur.fetchone()
         return row[0] if row else None
     except Exception:
-        logger.exception("Failed to look up existing session for %s (%s/%s)", ticket_id, project_id, role)
+        logger.exception("Failed to look up existing session for %s (%s/%s)", ticket_id, project_id, agent_login)
         return None
 
 
-async def update_session_active(project_id: str, ticket_id: str, role: str, acp_session_id: str) -> None:
+async def update_session_active(project_id: str, ticket_id: str, agent_login: str, acp_session_id: str) -> None:
     """Update the last_active_at timestamp for a session."""
     ts = _now_iso()
     conn = await _ensure_db()
     try:
         await conn.execute(
-            "UPDATE sessions SET last_active_at = ? WHERE project_id = ? AND ticket_id = ? AND ticket_role = ?",
-            (ts, project_id, ticket_id, role),
+            "UPDATE sessions SET last_active_at = ? WHERE project_id = ? AND ticket_id = ? AND agent_login = ?",
+            (ts, project_id, ticket_id, agent_login),
         )
         await conn.commit()
     except Exception:
-        logger.exception("Failed to update session active for %s (%s/%s)", ticket_id, project_id, role)
+        logger.exception("Failed to update session active for %s (%s/%s)", ticket_id, project_id, agent_login)
 
 
-async def enqueue_event(project_id: str, ticket_id: str, ticket_role: str, prompt: str, status: str = "pending") -> int:
+async def enqueue_event(project_id: str, ticket_id: str, agent_login: str, prompt: str, status: str = "pending") -> int:
     """Insert an event into the queue. Returns the queue item id."""
     ts = _now_iso()
     conn = await _ensure_db()
     try:
         cursor = await conn.execute(
-            "INSERT INTO queue (project_id, ticket_id, ticket_role, prompt, status, enqueued_at) VALUES (?, ?, ?, ?, ?, ?)",
-            (project_id, ticket_id, ticket_role, prompt, status, ts),
+            "INSERT INTO queue (project_id, ticket_id, agent_login, prompt, status, enqueued_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (project_id, ticket_id, agent_login, prompt, status, ts),
         )
         await conn.commit()
         return cursor.lastrowid
@@ -172,13 +172,13 @@ async def enqueue_event(project_id: str, ticket_id: str, ticket_role: str, promp
 async def dequeue_next_event(project_id: str) -> tuple | None:
     """Atomically return the oldest pending event for a project and mark it running.
 
-    Returns (id, project_id, ticket_id, ticket_role, prompt) or None if queue is empty.
+    Returns (id, project_id, ticket_id, agent_login, prompt) or None if queue is empty.
     """
     row = None
     conn = await _ensure_db()
     try:
         cur = await conn.execute(
-            "SELECT id, project_id, ticket_id, ticket_role, prompt FROM queue WHERE project_id = ? AND status = 'pending' ORDER BY id ASC LIMIT 1",
+            "SELECT id, project_id, ticket_id, agent_login, prompt FROM queue WHERE project_id = ? AND status = 'pending' ORDER BY id ASC LIMIT 1",
             (project_id,),
         )
         row = await cur.fetchone()

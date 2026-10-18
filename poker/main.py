@@ -50,10 +50,10 @@ async def run_agent(
     ticket_id: str,
     prompt: str,
     project_id: str,
-    role: str,
+    agent_login: str,
     acp_session_manager: "SessionManager | None" = None,
 ) -> None:
-    """Send *prompt* to the ACP client for the given (project, ticket, role) tuple.
+    """Send *prompt* to the ACP client for the given agent.
 
     Accepts an optional *acp_session_manager* parameter for dependency
     injection (testing).  When not provided, falls back to the
@@ -71,10 +71,10 @@ async def run_agent(
     if acp_session_manager is None:
         raise RuntimeError("ACP session manager not initialised — call init_acp() first")
 
-    # Get or create an ACP session for this (project, ticket, role) tuple.
-    # This returns the correct ACPClient for the role.
+    # Get or create an ACP session for this (project, ticket, agent) tuple.
+    # This returns the correct ACPClient for the agent.
     client = await acp_session_manager.get_or_create_acp_session(
-        project_id, ticket_id, role,
+        project_id, ticket_id, agent_login,
     )
 
     # Determine which acp_session_id to use for active tracking.
@@ -88,7 +88,7 @@ async def run_agent(
     try:
         await client.send_prompt(prompt)
     finally:
-        await update_session_active(project_id, ticket_id, role, acp_session_id)
+        await update_session_active(project_id, ticket_id, agent_login, acp_session_id)
         acp_session_manager.unregister_active(acp_session_id)
     logger.info("Agent finished for %s (session %s)", ticket_id, acp_session_id)
 
@@ -99,7 +99,7 @@ async def lifespan(_app: FastAPI):
     setup_logging()
     await init_db()
 
-    # Build per-role ACP clients from project configs.
+    # Build per-agent ACP clients from project configs.
     config = get_config()
     projects = config.get("projects", {})
     command = config.get("acp", {}).get("command", ["kimi", "acp"])
@@ -117,35 +117,31 @@ async def lifespan(_app: FastAPI):
         # Only use first project's user config for tokens (agents are shared)
         break
 
-    # Collect all unique roles across projects.
-    roles: dict[str, tuple[str, str | None]] = {}
+    # Collect all unique agents across projects.
+    agent_clients: dict[str, tuple[str, str | None]] = {}
     for pid, ppath in projects.items():
         project_config = load_project_poker_config(ppath)
         if not project_config:
             continue
-        for role_name, role_data in project_config.get("roles", {}).items():
-            if role_name in roles:
-                continue  # already seen this role
-            agent = role_data.get("agent", {})
-            if isinstance(agent, dict):
-                login = agent.get("login", "")
-            else:
-                login = str(agent or "")
+        for agent in project_config.get("agents", []):
+            login = agent.get("login", "")
             if not login:
                 continue
             login_lower = login.lower()
+            if login_lower in agent_clients:
+                continue  # already seen this agent
             token = agent_tokens.get(login_lower)
             if token is None:
                 logger.warning(
-                    "No token found for role '%s' (agent '%s') — "
+                    "No token found for agent '%s' — "
                     "client will run without YOUTRACK_AGENT_TOKEN",
-                    role_name, login,
+                    login,
                 )
-            roles[role_name] = (login, token)
+            agent_clients[login_lower] = (login, token)
 
-    if roles:
-        logger.info("Initialising %d per-role ACP clients: %s", len(roles), list(roles.keys()))
-    await init_acp(roles=roles if roles else None, command=command)
+    if agent_clients:
+        logger.info("Initialising %d per-agent ACP clients: %s", len(agent_clients), list(agent_clients.keys()))
+    await init_acp(agents=agent_clients if agent_clients else None, command=command)
 
     # Store session manager in app.state for DI consumption.
     _app.state.acp_session_manager = session_manager.acp_session_manager

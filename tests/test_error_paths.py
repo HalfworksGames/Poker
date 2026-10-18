@@ -42,11 +42,11 @@ _DEFAULT_WEBHOOK_CONFIG = {
 }
 
 _DEFAULT_POKER_CONFIG = {
-    "roles": {
-        "planner": {"skills": ["youtrack", "planner"], "agent": {"login": "planner"}},
-        "executor": {"skills": ["youtrack", "coder"], "agent": {"login": "executor"}},
-        "reviewer": {"skills": ["youtrack", "reviewer"], "agent": {"login": "alice"}},
-    }
+    "agents": [
+        {"login": "planner", "skills": ["youtrack", "planner"]},
+        {"login": "executor", "skills": ["youtrack", "coder"]},
+        {"login": "alice", "skills": ["youtrack", "reviewer"]},
+    ]
 }
 
 
@@ -480,7 +480,7 @@ class TestCommentUpdatedEvent:
             data = resp.json()
             assert data["status"] == "queued"
             assert len(data["roles"]) == 1
-            assert data["roles"][0]["role"] == "reviewer"
+            assert data["roles"][0]["role"] == "alice"
 
     def test_comment_updated_drops_agent_self_comment(self, tmp_project):
         """commentUpdated by the agent itself should be ignored with correct reason."""
@@ -579,7 +579,7 @@ class TestStartupRecovery:
             # Set up database with a pending item
             conn = _make_db_conn(db_path)
             conn.execute(
-                "INSERT INTO queue (project_id, ticket_id, ticket_role, prompt, status, enqueued_at) VALUES (?, ?, ?, ?, ?, ?)",
+                "INSERT INTO queue (project_id, ticket_id, agent_login, prompt, status, enqueued_at) VALUES (?, ?, ?, ?, ?, ?)",
                 ("PRI", "PRI-1", "planner", "recovery prompt", "pending", "2026-01-01T00:00:00Z"),
             )
             conn.commit()
@@ -603,8 +603,8 @@ class TestStartupRecovery:
         try:
             conn = _make_db_conn(db_path)
             conn.execute(
-                "INSERT INTO queue (project_id, ticket_id, ticket_role, prompt, status, enqueued_at) VALUES (?, ?, ?, ?, ?, ?)",
-                ("PRI", "PRI-2", "reviewer", "crash recovery prompt", "running", "2026-01-01T00:00:00Z"),
+                "INSERT INTO queue (project_id, ticket_id, agent_login, prompt, status, enqueued_at) VALUES (?, ?, ?, ?, ?, ?)",
+                ("PRI", "PRI-2", "alice", "crash recovery prompt", "running", "2026-01-01T00:00:00Z"),
             )
             conn.commit()
             conn.close()
@@ -642,11 +642,11 @@ class TestStartupRecovery:
         try:
             conn = _make_db_conn(db_path)
             conn.execute(
-                "INSERT INTO queue (project_id, ticket_id, ticket_role, prompt, status, enqueued_at) VALUES (?, ?, ?, ?, ?, ?)",
+                "INSERT INTO queue (project_id, ticket_id, agent_login, prompt, status, enqueued_at) VALUES (?, ?, ?, ?, ?, ?)",
                 ("PRI", "PRI-1", "planner", "prompt 1", "pending", "2026-01-01T00:00:00Z"),
             )
             conn.execute(
-                "INSERT INTO queue (project_id, ticket_id, ticket_role, prompt, status, enqueued_at) VALUES (?, ?, ?, ?, ?, ?)",
+                "INSERT INTO queue (project_id, ticket_id, agent_login, prompt, status, enqueued_at) VALUES (?, ?, ?, ?, ?, ?)",
                 ("SEC", "SEC-1", "executor", "prompt 2", "pending", "2026-01-01T00:00:00Z"),
             )
             conn.commit()
@@ -672,7 +672,7 @@ class TestStartupRecovery:
         try:
             conn = _make_db_conn(db_path)
             conn.execute(
-                "INSERT INTO queue (project_id, ticket_id, ticket_role, prompt, status, enqueued_at) VALUES (?, ?, ?, ?, ?, ?)",
+                "INSERT INTO queue (project_id, ticket_id, agent_login, prompt, status, enqueued_at) VALUES (?, ?, ?, ?, ?, ?)",
                 ("PRI", "PRI-1", "planner", "crash prompt", "running", "2026-01-01T00:00:00Z"),
             )
             conn.commit()
@@ -720,11 +720,11 @@ class TestQueueDrainErrorPaths:
         try:
             conn = _make_db_conn(db_path)
             conn.execute(
-                "INSERT INTO queue (project_id, ticket_id, ticket_role, prompt, status, enqueued_at) VALUES (?, ?, ?, ?, ?, ?)",
+                "INSERT INTO queue (project_id, ticket_id, agent_login, prompt, status, enqueued_at) VALUES (?, ?, ?, ?, ?, ?)",
                 ("PRI", "PRI-1", "planner", "bad prompt", "pending", "2026-01-01T00:00:00Z"),
             )
             conn.execute(
-                "INSERT INTO queue (project_id, ticket_id, ticket_role, prompt, status, enqueued_at) VALUES (?, ?, ?, ?, ?, ?)",
+                "INSERT INTO queue (project_id, ticket_id, agent_login, prompt, status, enqueued_at) VALUES (?, ?, ?, ?, ?, ?)",
                 ("PRI", "PRI-2", "executor", "good prompt", "pending", "2026-01-01T00:00:00Z"),
             )
             conn.commit()
@@ -788,7 +788,7 @@ class TestQueueDrainErrorPaths:
         try:
             conn = _make_db_conn(db_path)
             conn.execute(
-                "INSERT INTO queue (project_id, ticket_id, ticket_role, prompt, status, enqueued_at) VALUES (?, ?, ?, ?, ?, ?)",
+                "INSERT INTO queue (project_id, ticket_id, agent_login, prompt, status, enqueued_at) VALUES (?, ?, ?, ?, ?, ?)",
                 ("PRI", "PRI-1", "planner", "recovery prompt", "running", "2026-01-01T00:00:00Z"),
             )
             conn.commit()

@@ -39,14 +39,14 @@ def _check_acp_health() -> dict:
     if acp_session_manager is None:
         return {"status": "uninitialised"}
 
-    for role_name, client in acp_session_manager.role_clients.items():
+    for agent_login, client in acp_session_manager.agent_clients.items():
         process = client._process
         if process is None:
-            return {"status": "error", "detail": f"no subprocess for role '{role_name}'"}
+            return {"status": "error", "detail": f"no subprocess for agent '{agent_login}'"}
         if process.returncode is not None:
             return {
                 "status": "error",
-                "detail": f"subprocess for role '{role_name}' exited with code {process.returncode}",
+                "detail": f"subprocess for agent '{agent_login}' exited with code {process.returncode}",
             }
 
     return {"status": "ok"}

@@ -7,9 +7,9 @@ def format_mention_prompt(
     author_login: str,
     comment_text: str,
     skills: list[str] | None = None,
-    role_name: str | None = None,
+    agent_login: str | None = None,
 ) -> str:
-    role_display = role_name or "N/A"
+    agent_display = agent_login or "N/A"
     skills_section = ""
     if skills:
         skills_lines = "\n".join(f"- {s}" for s in skills)
@@ -20,7 +20,7 @@ def format_mention_prompt(
         f"Timestamp: {timestamp}\n"
         f"Project:   {project_id}\n"
         f"Issue:     {issue_id} — \"{summary}\"\n"
-        f"Role:      {role_display}\n"
+        f"Agent:     {agent_display}\n"
         f"Author:    {author_name} (@{author_login})\n\n"
         f"---\n\n"
         f"User @{author_login} mentioned you in a comment:\n\n"

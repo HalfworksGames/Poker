@@ -3,50 +3,45 @@ from .logging_config import get_logger
 logger = get_logger("poker.roles")
 
 
-def validate_agent_roles(poker_config: dict) -> dict[str, tuple[str, list[str]]] | None:
-    """Validate that each agent login maps to exactly one role.
+def validate_agents(poker_config: dict) -> dict[str, tuple[str, list[str]]] | None:
+    """Validate that each agent login is unique.
 
-    Roles are dispatched by agent mention, not ticket state.
-
-    Returns a mapping of {agent_login_lower: (role_name, skills)} on success,
+    Returns a mapping of {agent_login_lower: (login, skills)} on success,
     ``None`` if any agent login is duplicated (reject the entire config),
-    or an empty dict when no roles are defined.
+    or an empty dict when no agents are defined.
     """
     if not poker_config:
         return {}
-    roles = poker_config.get("roles", {})
-    agent_to_role: dict[str, tuple[str, list[str]]] = {}
-    for role_name, role_data in roles.items():
-        agent = role_data.get("agent", {})
-        if isinstance(agent, dict):
-            login = agent.get("login", "")
-        else:
-            login = str(agent or "")
+    agents = poker_config.get("agents", [])
+    if not agents:
+        return {}
+    agent_map: dict[str, tuple[str, list[str]]] = {}
+    for agent in agents:
+        login = agent.get("login", "")
         if not login:
             continue
         login_lower = login.lower()
-        if login_lower in agent_to_role:
-            prev_role = agent_to_role[login_lower][0]
-            logger.error("Agent '%s' is assigned to both '%s' and '%s' — duplicate agent login rejected", login, prev_role, role_name)
+        if login_lower in agent_map:
+            logger.error("Duplicate agent login '%s' — rejecting config", login)
             return None  # reject entire config
-        skills = role_data.get("skills", [])
-        agent_to_role[login_lower] = (role_name, skills)
-    return agent_to_role
+        skills = agent.get("skills", [])
+        agent_map[login_lower] = (login, skills)
+    return agent_map
 
 
-def resolve_agent_role(poker_config: dict, agent_login: str) -> tuple[str, str, list[str]] | None:
-    """Find the single role belonging to an agent by login.
+def resolve_agent(poker_config: dict, agent_login: str) -> tuple[str, list[str]] | None:
+    """Find an agent by login and return (login, skills).
 
-    Roles are dispatched by agent mention, not ticket state. Returns
-    (role_name, agent_login, skills) or None.
+    Returns ``(login, skills)`` or ``None`` if not found.
     """
     if not poker_config or not agent_login:
         return None
-    roles = poker_config.get("roles", {})
-    for role_name, role_data in roles.items():
-        agent = role_data.get("agent", {})
-        role_login = agent.get("login", "").lower() if isinstance(agent, dict) else str(agent or "").lower()
-        if role_login == agent_login.lower():
-            skills = role_data.get("skills", [])
-            return (role_name, role_login, skills)
+    agents = poker_config.get("agents", [])
+    if not agents:
+        return None
+    for agent in agents:
+        login = agent.get("login", "")
+        if login.lower() == agent_login.lower():
+            skills = agent.get("skills", [])
+            return (login, skills)
     return None

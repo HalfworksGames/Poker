@@ -1,16 +1,7 @@
 {
-  "roles": {
-    "planner": {
-      "skills": ["youtrack", "planner"],
-      "agent": {"login": "planner"}
-    },
-    "executor": {
-      "skills": ["youtrack", "coder"],
-      "agent": {"login": "executor"}
-    },
-    "reviewer": {
-      "skills": ["youtrack", "reviewer"],
-      "agent": {"login": "alice"}
-    }
-  }
+  "agents": [
+    {"login": "planner", "skills": ["youtrack", "planner"]},
+    {"login": "executor", "skills": ["youtrack", "coder"]},
+    {"login": "alice", "skills": ["youtrack", "reviewer"]}
+  ]
 }

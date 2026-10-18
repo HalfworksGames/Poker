@@ -14,7 +14,7 @@ from .config import get_config, load_project_poker_config
 from .logging_config import get_logger
 from .persistence import enqueue_event
 from .prompts import format_mention_prompt
-from .roles import resolve_agent_role
+from .roles import resolve_agent
 from .queue import start_queue_worker
 
 if TYPE_CHECKING:
@@ -107,15 +107,10 @@ async def handle_youtrack_webhook(request: Request):
     author_login = comment.get("author", {}).get("login", "")
     author_name  = comment.get("author", {}).get("fullName", "Unknown")
 
-    # Collect all known agent logins from roles
-    roles = project_config.get("roles", {})
+    # Collect all known agent logins from agents[] list
     agent_logins = set()
-    for role_data in roles.values():
-        agent = role_data.get("agent", {})
-        if isinstance(agent, dict):
-            login = agent.get("login", "")
-        else:
-            login = str(agent or "")
+    for agent in project_config.get("agents", []):
+        login = agent.get("login", "")
         if login:
             agent_logins.add(login.lower())
     agent_logins = list(agent_logins)
@@ -136,16 +131,16 @@ async def handle_youtrack_webhook(request: Request):
         return JSONResponse(content={"status": "ignored", "reason": "no agent mentioned", "event": event})
 
     # Dispatch one event per mentioned agent (excluding the comment author)
-    queued_roles = []
+    queued_agents = []
     for mentioned_login in mentioned_logins:
         # Skip if the mentioned agent is the comment author (loop prevention)
         if mentioned_login == author_login.lower():
             logger.info("Dropping %s — %s is the comment author", event, mentioned_login)
             continue
 
-        role_result = resolve_agent_role(project_config, mentioned_login)
-        if role_result:
-            role_name, role_agent_login, skills = role_result
+        agent_result = resolve_agent(project_config, mentioned_login)
+        if agent_result:
+            agent_login, skills = agent_result
             prompt = format_mention_prompt(
                 timestamp=timestamp,
                 project_id=project_id,
@@ -155,23 +150,23 @@ async def handle_youtrack_webhook(request: Request):
                 author_login=author_login,
                 comment_text=comment_text,
                 skills=skills,
-                role_name=role_name,
+                agent_login=agent_login,
             )
-            queue_id = await enqueue_event(project_id, issue_id, role_name, prompt, "pending")
-            logger.info("Enqueued event %s for %s (project=%s, role=%s)", queue_id, issue_id, project_id, role_name)
-            queued_roles.append({"role": role_name, "queue_id": queue_id})
+            queue_id = await enqueue_event(project_id, issue_id, agent_login, prompt, "pending")
+            logger.info("Enqueued event %s for %s (project=%s, agent=%s)", queue_id, issue_id, project_id, agent_login)
+            queued_agents.append({"role": agent_login, "queue_id": queue_id})
 
-    if queued_roles:
+    if queued_agents:
         # Resolve ACP dependencies via DI and pass them to the queue worker.
         acp_session_manager = get_acp_dependencies()
         asyncio.create_task(start_queue_worker(project_id, acp_session_manager=acp_session_manager))
 
     return JSONResponse(content={
-        "status": "queued" if queued_roles else "ignored",
+        "status": "queued" if queued_agents else "ignored",
         "event": event,
         "issue": issue_id,
-        "roles": queued_roles,
-        "reason": "all mentioned agents are the comment author" if not queued_roles else None,
+        "roles": queued_agents,
+        "reason": "all mentioned agents are the comment author" if not queued_agents else None,
         "project_path": project_path,
     })
 

@@ -70,8 +70,8 @@ def load_project_poker_config(project_path: str) -> dict | None:
     if not base and not user:
         return None
 
-    # Validate: each agent login must map to exactly one role
-    from .roles import validate_agent_roles
+    # Validate: each agent login must be unique
+    from .roles import validate_agents
 
     if not user:
         config = base
@@ -80,8 +80,8 @@ def load_project_poker_config(project_path: str) -> dict | None:
     else:
         config = _deep_merge(base, user)
 
-    agent_map = validate_agent_roles(config)
-    if agent_map is None and config.get("roles"):
-        logger.error("Agent role validation failed for '%s' — rejecting config", project_path)
+    agent_map = validate_agents(config)
+    if agent_map is None and config.get("agents"):
+        logger.error("Agent validation failed for '%s' — rejecting config", project_path)
         return None
     return config
