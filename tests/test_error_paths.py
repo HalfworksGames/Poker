@@ -103,6 +103,16 @@ def _sample_payload(event="commentAdded", comment_text="", author_login="alice",
 class TestACPTimout:
     """Test ACP client timeout behaviour on _request."""
 
+    def test_timeout_stored_on_client(self):
+        """ACPClient should store the timeout value passed at construction."""
+        acp = ACPClient(["kimi", "acp"], timeout=600.0)
+        assert acp._timeout == 600.0
+
+    def test_timeout_defaults_to_300(self):
+        """When no timeout is provided, the default should be 300.0."""
+        acp = ACPClient(["kimi", "acp"])
+        assert acp._timeout == 300.0
+
     def test_request_times_out(self):
         """A request that does not receive a response within the timeout should raise RuntimeError."""
         acp = ACPClient(["kimi", "acp"])

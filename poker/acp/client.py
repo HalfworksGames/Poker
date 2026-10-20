@@ -28,6 +28,7 @@ class ACPClient:
         *,
         agent_login: str | None = None,
         token: str | None = None,
+        timeout: float = 300.0,
     ) -> None:
         """Create the client.
 
@@ -36,10 +37,12 @@ class ACPClient:
         *token* is the YouTrack auth token — when provided, it is injected
         as the ``YOUTRACK_AGENT_TOKEN`` environment variable so Kimi
         authenticates as this agent.
+        *timeout* is the request timeout in seconds (default 300).
         """
         self._command = command
         self._agent_login = agent_login
         self._token = token
+        self._timeout = timeout
         self._process: asyncio.subprocess.Process | None = None
 
         self._acp_session_id: str | None = None
@@ -167,7 +170,7 @@ class ACPClient:
 
         # Release lock so _read_loop can process responses
         try:
-            response = await asyncio.wait_for(future, timeout=300.0)
+            response = await asyncio.wait_for(future, timeout=self._timeout)
         except asyncio.TimeoutError:
             self._pending_responses.pop(req_id, None)
             logger.error("Request '%s' (id=%s) timed out — terminating subprocess", method, req_id)

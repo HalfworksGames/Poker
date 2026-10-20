@@ -42,6 +42,7 @@ class SessionManager:
         self,
         agents: dict[str, tuple[str, str | None]] | None = None,
         command: list[str] | None = None,
+        timeout: float = 300.0,
     ) -> None:
         """Create one ACPClient per agent and initialise them.
 
@@ -50,16 +51,26 @@ class SessionManager:
 
         When *agents* is empty or ``None``, falls back to a single default
         client using the supplied *command* (backward-compatible mode).
+
+        *timeout* is the request timeout in seconds (default 300).
         """
         if agents:
             for agent_login, (login, token) in agents.items():
-                client = ACPClient(command or ["kimi", "acp"], agent_login=login, token=token)
+                client = ACPClient(
+                    command or ["kimi", "acp"],
+                    agent_login=login,
+                    token=token,
+                    timeout=timeout,
+                )
                 await client.initialize()
                 self.agent_clients[agent_login] = client
                 logger.info("Initialised agent client '%s'", agent_login)
         else:
             # Backward-compatible: single default client
-            default_client = ACPClient(command or ["kimi", "acp"])
+            default_client = ACPClient(
+                command or ["kimi", "acp"],
+                timeout=timeout,
+            )
             await default_client.initialize()
             self.agent_clients["default"] = default_client
             logger.info("Initialised default ACP client (backward-compatible mode)")
@@ -136,14 +147,17 @@ class SessionManager:
 async def init_acp(
     agents: dict[str, tuple[str, str | None]] | None = None,
     command: list[str] | None = None,
+    timeout: float = 300.0,
 ) -> None:
     """Start the ACP clients and session manager.
 
     *agents* is ``{agent_login: (login, token)}`` for per-agent mode.
     When *agents* is ``None``, falls back to a single default client
     using *command* (backward-compatible mode).
+
+    *timeout* is the request timeout in seconds (default 300).
     """
     global acp_session_manager
     acp_session_manager = SessionManager(DB_PATH)
-    await acp_session_manager.initialize(agents, command)
+    await acp_session_manager.initialize(agents, command, timeout)
     logger.info("Client initialised and handshake complete.")

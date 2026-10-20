@@ -103,6 +103,7 @@ async def lifespan(_app: FastAPI):
     config = get_config()
     projects = config.get("projects", {})
     command = config.get("acp", {}).get("command", ["kimi", "acp"])
+    timeout = config.get("acp", {}).get("timeout", 300.0)
 
     # Load .poker.user.json from the first project to get agent tokens.
     agent_tokens: dict[str, str] = {}
@@ -141,7 +142,7 @@ async def lifespan(_app: FastAPI):
 
     if agent_clients:
         logger.info("Initialising %d per-agent ACP clients: %s", len(agent_clients), list(agent_clients.keys()))
-    await init_acp(agents=agent_clients if agent_clients else None, command=command)
+    await init_acp(agents=agent_clients if agent_clients else None, command=command, timeout=timeout)
 
     # Store session manager in app.state for DI consumption.
     _app.state.acp_session_manager = session_manager.acp_session_manager
