@@ -149,8 +149,8 @@ class TestACPTimout:
         result = asyncio.run(_coro())
         assert result == 0
 
-    def test_request_timeout_does_not_close_process(self):
-        """A timeout should NOT terminate the subprocess — the caller decides what to do."""
+    def test_request_timeout_terminates_process(self):
+        """A timeout should terminate the subprocess to avoid zombie processes."""
         acp = ACPClient(["kimi", "acp"])
         mock_process = MagicMock()
         mock_process.stdin = MagicMock()
@@ -163,15 +163,26 @@ class TestACPTimout:
         async def _coro():
             acp._write_loop = asyncio.get_running_loop()
             acp._lock = asyncio.Lock()
-            with patch("asyncio.wait_for", side_effect=asyncio.TimeoutError):
+
+            # First call to wait_for (request timeout) raises;
+            # second call (process terminate wait) returns normally.
+            call_count = [0]
+
+            def side_effect(*args, **kwargs):
+                call_count[0] += 1
+                if call_count[0] == 1:
+                    raise asyncio.TimeoutError()
+                return asyncio.sleep(0)
+
+            with patch("asyncio.wait_for", side_effect=side_effect):
                 try:
                     await acp._request("session/prompt", {})
                 except RuntimeError:
                     pass
-            return mock_process.terminate.called or mock_process.kill.called
+            return mock_process.terminate.called
 
         result = asyncio.run(_coro())
-        assert result is False
+        assert result is True
 
 
 # ---------------------------------------------------------------------------

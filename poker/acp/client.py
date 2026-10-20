@@ -88,6 +88,10 @@ class ACPClient:
 
     async def close(self) -> None:
         """Terminate the subprocess and clean up resources."""
+        await self._terminate_process()
+
+    async def _terminate_process(self) -> None:
+        """Cancel the reader task and terminate/kill the subprocess."""
         if self._reader_task:
             self._reader_task.cancel()
             try:
@@ -166,6 +170,8 @@ class ACPClient:
             response = await asyncio.wait_for(future, timeout=300.0)
         except asyncio.TimeoutError:
             self._pending_responses.pop(req_id, None)
+            logger.error("Request '%s' (id=%s) timed out — terminating subprocess", method, req_id)
+            await self._terminate_process()
             raise RuntimeError(f"ACP request '{method}' (id={req_id}) timed out")
 
         self._pending_responses.pop(req_id, None)
