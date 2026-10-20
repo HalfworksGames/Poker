@@ -32,7 +32,6 @@ WEBHOOK_SECRET_HEADER = DEFAULT_WEBHOOK_HEADER
 
 
 def _verify_webhook_secret(
-    raw_secret: str,
     project_config: dict | None,
     request: Request,
 ) -> bool:
@@ -89,8 +88,7 @@ async def handle_youtrack_webhook(request: Request):
         )
 
     # Authenticate the request against project-local youtrack.auth
-    raw_secret = request.headers.get(DEFAULT_WEBHOOK_HEADER, "")
-    if not _verify_webhook_secret(raw_secret, project_config, request):
+    if not _verify_webhook_secret(project_config, request):
         raise HTTPException(status_code=401, detail="Invalid or missing webhook secret")
 
     # Only comments are actionable — drop everything else silently
