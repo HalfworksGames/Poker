@@ -5,7 +5,7 @@ import os
 import sqlite3
 import tempfile
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -110,15 +110,4 @@ def pytest_sessionfinish(session, exitstatus):
         pass
 
 
-@pytest.fixture()
-def _patch_db(monkeypatch: pytest.MonkeyPatch, db_path: Path):
-    """Helper to patch persistence.DB_PATH and _ensure_db for a test."""
-    import sys
-    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-    from poker import persistence
 
-    monkeypatch.setattr(persistence, "DB_PATH", db_path)
-    # Re-import to pick up patched DB_PATH in session_manager
-    import importlib
-    from poker.acp import session_manager as sm
-    importlib.reload(sm)
