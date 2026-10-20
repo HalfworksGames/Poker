@@ -51,12 +51,35 @@ def _load_json_file(project_path: str, filename: str) -> dict | None:
         return None
 
 
+def _merge_agents(base_agents: list[dict], override_agents: list[dict]) -> list[dict]:
+    """Merge two agent lists, combining properties by login.
+
+    Agents are matched case-insensitively on ``login``. Properties from the
+    override list take precedence; properties that exist only in the base
+    list (such as ``skills``) are preserved.
+    """
+    merged: dict[str, dict] = {}
+    for agent in base_agents:
+        login = agent.get("login", "").lower()
+        if login:
+            merged[login] = dict(agent)
+    for agent in override_agents:
+        login = agent.get("login", "").lower()
+        if login in merged:
+            merged[login].update(agent)
+        elif login:
+            merged[login] = dict(agent)
+    return list(merged.values())
+
+
 def _deep_merge(base: dict, override: dict) -> dict:
     """Deep merge *override* into *base*. Returns a new dict."""
     result = base.copy()
     for key, value in override.items():
         if key in result and isinstance(result[key], dict) and isinstance(value, dict):
             result[key] = _deep_merge(result[key], value)
+        elif key == "agents" and isinstance(result[key], list) and isinstance(value, list):
+            result[key] = _merge_agents(result[key], value)
         else:
             result[key] = value
     return result

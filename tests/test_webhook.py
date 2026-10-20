@@ -407,3 +407,20 @@ class TestConfigValidation:
         assert data["status"] == "queued"
         assert len(data["roles"]) == 1
         assert data["roles"][0]["role"] == "planner"
+
+    def test_merge_preserves_skills_from_base_config(self, tmp_project):
+        """Skills defined in .poker.json must survive merging with .poker.user.json
+        which contains agent tokens but no skills."""
+        import poker.config as config_mod
+
+        config_mod.load_project_poker_config.cache_clear()
+        merged = config_mod.load_project_poker_config(str(tmp_project))
+
+        assert merged is not None
+        planner = next(a for a in merged["agents"] if a["login"] == "planner")
+        assert "youtrack" in planner["skills"]
+        assert "planner" in planner["skills"]
+
+        executor = next(a for a in merged["agents"] if a["login"] == "executor")
+        assert "youtrack" in executor["skills"]
+        assert "coder" in executor["skills"]
