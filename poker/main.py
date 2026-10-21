@@ -12,7 +12,7 @@ from .config import get_config, load_project_poker_config
 from .logging_config import get_logger, setup_logging
 from .health import register_health_routes
 from .persistence import close_db, init_db, update_session_active
-from .queue import recover_pending_queue
+from .queue import _get_worker_spawn_lock, _queue_workers, recover_pending_queue
 from .webhook import register_webhook_routes
 
 if TYPE_CHECKING:
@@ -149,9 +149,25 @@ async def lifespan(_app: FastAPI):
     await recover_pending_queue()
     yield
     logger.info("Shutting down — all queue workers will finish current events.")
+
+    # Cancel all queue worker tasks before closing resources.
+    async with await _get_worker_spawn_lock():
+        for task in _queue_workers.values():
+            task.cancel()
+        _queue_workers.clear()
+
+    # Close ACP clients — each client close is individually wrapped internally.
     if session_manager.acp_session_manager:
-        await session_manager.acp_session_manager.close()
-    await close_db()
+        try:
+            await session_manager.acp_session_manager.close()
+        except Exception:
+            logger.exception("Error closing ACP session manager")
+
+    # Close database — must run even if ACP close fails.
+    try:
+        await close_db()
+    except Exception:
+        logger.exception("Error closing database")
 
 
 def _load_user_config(project_path: str) -> dict | None:
