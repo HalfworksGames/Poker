@@ -2,15 +2,15 @@
     "agents": [
         {
             "login": "planner",
-            "skills": ["youtrack", "planner"]
+            "skills": ["youtrack", "planner", "git-workflow"]
         },
         {
             "login": "coder",
-            "skills": ["youtrack"]
+            "skills": ["youtrack", "git-workflow"]
         },
         {
             "login": "reviewer",
-            "skills": ["youtrack"]
+            "skills": ["youtrack", "git-workflow"]
         }
     ]
 }
