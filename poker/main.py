@@ -111,13 +111,16 @@ async def lifespan(_app: FastAPI):
     #   - same YouTrack instance (same/unknown base_url)  -> drift: warn loudly
     #   - different instances                              -> legitimate (agents
     #     hold per-instance tokens): info log only, no drift alarm
+    # A project that omits youtrack.base_url runs on the app-level default,
+    # so it is classified against that default — not treated as unknown.
+    app_base_url = config.get("youtrack", {}).get("base_url")
     agent_tokens: dict[str, str] = {}
     token_source: dict[str, tuple[str, str | None]] = {}
     for pid, ppath in projects.items():
         user_config = _load_user_config(ppath)
         if not (user_config and "agents" in user_config):
             continue
-        base_url = (user_config.get("youtrack") or {}).get("base_url")
+        base_url = (user_config.get("youtrack") or {}).get("base_url") or app_base_url
         for agent in user_config["agents"]:
             login = agent.get("login", "").lower()
             token = agent.get("token", "")

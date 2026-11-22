@@ -163,3 +163,61 @@ async def test_token_conflict_across_instances_is_not_a_drift(tmp_path, caplog):
     # A cross-instance conflict is the expected multi-instance case, not drift
     # — it must NOT raise the drift warning (it may be logged at info level).
     assert not [m for m in caplog.messages if "alice" in m and "conflict" in m.lower()]
+
+
+@pytest.mark.asyncio
+async def test_omitted_base_url_against_app_default_warns(tmp_path, caplog):
+    """Mixed base_url shapes classify against the app-level default: if a
+    project omits youtrack.base_url (so it runs on the default from
+    config.json) and the other project states an explicit base_url that is
+    exactly that default, they are on the SAME instance and a conflicting
+    token must warn — not be logged as 'different YouTrack instances'."""
+    from poker import main as main_mod
+
+    APP_DEFAULT = "http://yt-default:8080"
+
+    # PRI: no youtrack section at all -> runs on the app-level default.
+    pri = _make_project(
+        tmp_path, "PRI",
+        agents=[{"login": "alice", "skills": []}],
+        user_agents=[{"login": "alice", "token": "pri-token"}],
+    )
+    # PKR: explicit base_url == the app-level default, different token.
+    pkr = _make_project(
+        tmp_path, "PKR",
+        agents=[{"login": "alice", "skills": []}],
+        user_agents=[{"login": "alice", "token": "pkr-token"}],
+    )
+    path = Path(tmp_path) / "PKR" / ".poker.user.json"
+    cfg = json.loads(path.read_text())
+    cfg["youtrack"] = {"base_url": APP_DEFAULT}
+    path.write_text(json.dumps(cfg))
+
+    init_acp = AsyncMock()
+    sm_original = main_mod.session_manager.acp_session_manager
+    main_mod.session_manager.acp_session_manager = None
+    try:
+        with (
+            patch.object(main_mod, "get_config", return_value={
+                "projects": {"PRI": pri, "PKR": pkr},
+                "youtrack": {"base_url": APP_DEFAULT},
+            }),
+            patch.object(main_mod, "init_db", AsyncMock()),
+            patch.object(main_mod, "recover_pending_queue", AsyncMock()),
+            patch.object(main_mod, "init_acp", init_acp),
+            caplog.at_level("WARNING", logger="poker.main"),
+        ):
+            async with main_mod.lifespan(FastAPI()):
+                pass
+    finally:
+        main_mod.session_manager.acp_session_manager = sm_original
+
+    agents = init_acp.call_args.kwargs["agents"]
+    assert agents["alice"][1] == "pri-token"  # first in config order wins
+    conflict_warnings = [
+        m for m in caplog.messages
+        if "alice" in m and "conflict" in m.lower()
+    ]
+    assert conflict_warnings, (
+        "same-instance conflict (omitted base_url vs app default) must warn"
+    )
