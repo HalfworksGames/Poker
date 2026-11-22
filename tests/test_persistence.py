@@ -302,3 +302,75 @@ class TestQueueCRUD:
             assert count == 2
         finally:
             p.DB_PATH = original
+
+
+class TestDequeueGuard:
+    """The dequeue UPDATE must only claim rows still 'pending' — a row whose
+    status changes between SELECT and UPDATE (e.g. a second process on the
+    same DB) must be skipped, never double-dequeued."""
+
+    @pytest.mark.asyncio
+    async def test_dequeue_marks_claimed_row_running(self, db_path):
+        import poker.persistence as p
+        original = p.DB_PATH
+        p.DB_PATH = db_path
+
+        try:
+            await p.enqueue_event("PRI", "PRI-900", "alice", "p1")
+            await p.enqueue_event("PRI", "PRI-901", "alice", "p2")
+
+            row = await p.dequeue_next_event("PRI")
+            assert row is not None
+            assert row[0] == 1  # oldest first
+
+            conn = await p._ensure_db()
+            cur = await conn.execute("SELECT id, status FROM queue ORDER BY id")
+            statuses = {r[0]: r[1] for r in await cur.fetchall()}
+            assert statuses == {1: "running", 2: "pending"}
+        finally:
+            p.DB_PATH = original
+
+    @pytest.mark.asyncio
+    async def test_dequeue_skips_row_claimed_by_concurrent_writer(self, db_path):
+        """Simulate a second process flipping the row to 'running' between the
+        dequeue's SELECT and UPDATE: the guard (status check + rowcount) must
+        yield None instead of a double claim."""
+        import poker.persistence as p
+        original = p.DB_PATH
+        p.DB_PATH = db_path
+
+        try:
+            conn = await p._ensure_db()
+            await p.enqueue_event("PRI", "PRI-910", "alice", "p1")
+
+            real_execute = conn.execute
+
+            async def sneaky_execute(sql, params=()):
+                result = await real_execute(sql, params)
+                # After the dequeue's SELECT, claim the row like a second
+                # process would, before the guarded UPDATE runs.
+                if "ORDER BY id ASC" in sql and "status = 'pending'" in sql:
+                    cur2 = await real_execute(
+                        "SELECT id FROM queue WHERE status = 'pending' LIMIT 1"
+                    )
+                    victim_row = await cur2.fetchone()
+                    assert victim_row is not None
+                    await real_execute(
+                        "UPDATE queue SET status = 'running' WHERE id = ?", (victim_row[0],)
+                    )
+                    await conn.commit()
+                return result
+
+            conn.execute = sneaky_execute  # type: ignore[method-assign]
+            try:
+                row = await p.dequeue_next_event("PRI")
+                assert row is None, "row lost to a concurrent claim must not be returned"
+
+                cur = await real_execute("SELECT status FROM queue WHERE id = 1")
+                status_row = await cur.fetchone()
+                assert status_row is not None
+                assert status_row[0] == "running"
+            finally:
+                conn.execute = real_execute
+        finally:
+            p.DB_PATH = original

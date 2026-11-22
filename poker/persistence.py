@@ -170,9 +170,17 @@ async def enqueue_event(project_id: str, ticket_id: str, agent_login: str, promp
 
 
 async def dequeue_next_event(project_id: str) -> tuple | None:
-    """Atomically return the oldest pending event for a project and mark it running.
+    """Return the oldest pending event for a project and mark it running.
 
-    Returns (id, project_id, ticket_id, agent_login, prompt) or None if queue is empty.
+    The SELECT and the guarded UPDATE are separate statements, but the
+    UPDATE only claims rows still in 'pending' (``status='pending'`` guard +
+    rowcount check), so a row whose status changes between the two — e.g. by
+    a second process on the same DB — is skipped rather than double-dequeued.
+    Callers are additionally expected to serialize per project (the drain
+    loop runs under the project lock).
+
+    Returns (id, project_id, ticket_id, agent_login, prompt) or None if the
+    queue is empty.
     """
     row = None
     conn = await _ensure_db()
@@ -183,12 +191,20 @@ async def dequeue_next_event(project_id: str) -> tuple | None:
         )
         row = await cur.fetchone()
         if row:
-            await conn.execute(
-                "UPDATE queue SET status = 'running' WHERE id = ?",
+            cur = await conn.execute(
+                "UPDATE queue SET status = 'running' WHERE id = ? AND status = 'pending'",
                 (row[0],),
             )
             await conn.commit()
+            if cur.rowcount != 1:
+                logger.warning(
+                    "Lost claim on queue item %s for project %s — status changed between SELECT and UPDATE; skipping",
+                    row[0], project_id,
+                )
+                row = None
     except Exception:
+        # A failure after the SELECT must not yield an unclaimed row.
+        row = None
         logger.exception("Failed to dequeue event for project %s", project_id)
     if row:
         return (row[0], row[1], row[2], row[3], row[4])
