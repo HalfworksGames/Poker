@@ -19,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from poker.webhook import register_webhook_routes
+from poker.webhook import register_webhook_routes, WEBHOOK_SECRET_HEADER
 import aiosqlite
 from poker.acp.session_manager import SessionManager
 from poker.acp.client import ACPClient
@@ -161,7 +161,7 @@ class TestGoldenPath:
         )
 
         # --- Step 1: Hit the webhook endpoint ---
-        resp = await asyncio.to_thread(client.post, "/webhook/youtrack", json=payload)
+        resp = await asyncio.to_thread(client.post, "/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: "test-webhook-secret"})
         assert resp.status_code == 200
         data = resp.json()
         assert data["status"] == "queued"
@@ -243,7 +243,7 @@ class TestMultipleTickets:
             comment_text="@planner fix ticket one",
             issue_id="PRI-300",
             summary="Ticket one",
-        ))
+        ), headers={WEBHOOK_SECRET_HEADER: "test-webhook-secret"})
         assert resp1.json()["status"] == "queued"
 
         # Second ticket
@@ -252,7 +252,7 @@ class TestMultipleTickets:
             issue_id="PRI-301",
             summary="Ticket two",
             timestamp="2026-10-11T14:01:00.000Z",
-        ))
+        ), headers={WEBHOOK_SECRET_HEADER: "test-webhook-secret"})
         assert resp2.json()["status"] == "queued"
 
         # Drain both
@@ -296,7 +296,7 @@ class TestSessionReuse:
             comment_text="@planner first comment",
             issue_id="PRI-400",
             summary="Shared ticket",
-        ))
+        ), headers={WEBHOOK_SECRET_HEADER: "test-webhook-secret"})
 
         # Second comment (different timestamp to simulate real timing)
         await asyncio.to_thread(client.post, "/webhook/youtrack", json=_payload(
@@ -304,7 +304,7 @@ class TestSessionReuse:
             issue_id="PRI-400",
             summary="Shared ticket",
             timestamp="2026-10-11T15:01:00.000Z",
-        ))
+        ), headers={WEBHOOK_SECRET_HEADER: "test-webhook-secret"})
 
         # Drain both queue items
         await _drain("PRI", mocks["session_manager"])
@@ -350,7 +350,7 @@ class TestFilteringIntegration:
             "project": {"key": "PRI"},
             "timestamp": "2026-10-11T16:00:00.000Z",
         }
-        resp = await asyncio.to_thread(client.post, "/webhook/youtrack", json=payload)
+        resp = await asyncio.to_thread(client.post, "/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: "test-webhook-secret"})
         assert resp.status_code == 200
         assert resp.json()["status"] == "ignored"
 
@@ -375,7 +375,7 @@ class TestFilteringIntegration:
             issue_id="PRI-501",
             summary="No mention",
         )
-        resp = await asyncio.to_thread(client.post, "/webhook/youtrack", json=payload)
+        resp = await asyncio.to_thread(client.post, "/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: "test-webhook-secret"})
         assert resp.status_code == 200
         assert resp.json()["status"] == "ignored"
 
@@ -407,13 +407,13 @@ class TestQueuePersistence:
             comment_text="@planner first",
             issue_id="PRI-600",
             summary="First",
-        ))
+        ), headers={WEBHOOK_SECRET_HEADER: "test-webhook-secret"})
         await asyncio.to_thread(client.post, "/webhook/youtrack", json=_payload(
             comment_text="@planner second",
             issue_id="PRI-601",
             summary="Second",
             timestamp="2026-10-11T17:01:00.000Z",
-        ))
+        ), headers={WEBHOOK_SECRET_HEADER: "test-webhook-secret"})
 
         # Verify both are pending
         db = await aiosqlite.connect(str(mocks["db_path"]))
@@ -463,7 +463,7 @@ class TestMultipleMentions:
             issue_id="PRI-700",
             summary="Multi-mention",
         )
-        resp = await asyncio.to_thread(client.post, "/webhook/youtrack", json=payload)
+        resp = await asyncio.to_thread(client.post, "/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: "test-webhook-secret"})
         assert resp.status_code == 200
         data = resp.json()
         assert data["status"] == "queued"

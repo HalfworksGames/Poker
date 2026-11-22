@@ -164,7 +164,7 @@ Both YouTrack and Poker support a shared secret to authenticate webhook requests
    | `auth.header` | HTTP header name carrying the secret. Default: `X-YouTrack-Token` (YouTrack's built-in default). |
    | `auth.token` | The shared secret that must match YouTrack's Webhook Token. |
 
-The token must match on both sides. If no auth is configured in Poker, requests are accepted without authentication (with a one-time warning log).
+The token must match on both sides. **Webhook auth is mandatory**: if `youtrack.auth` is not configured (or its `token` key is missing) in Poker, every webhook request is rejected with **401** — the server binds `0.0.0.0`, so silently accepting unauthenticated requests would let anyone who can reach the port trigger agent runs. The only way to disable authentication is the explicit opt-out: set `youtrack.auth.token` to an empty string (`""`). That is an intentional "I'm ok with no auth" choice, and Poker logs a loud one-time warning on the first unauthenticated request.
 
 ### Step 3: Configure the Endpoint
 

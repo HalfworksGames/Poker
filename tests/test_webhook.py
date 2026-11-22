@@ -192,7 +192,10 @@ class TestAgentMentionRouting:
             mock_poker.return_value = {
                 "agents": [
                     {"login": "alice", "skills": ["youtrack"]},
-                ]
+                ],
+                "youtrack": {
+                    "auth": {"header": "X-YouTrack-Token", "token": "test-webhook-secret"},
+                },
             }
             resp = c.post("/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: WEBHOOK_SECRET})
             assert resp.status_code == 200
@@ -463,10 +466,11 @@ class TestWebhookAuthentication:
         data = resp.json()
         assert data["status"] == "queued"
 
-    def test_no_secret_config_skips_auth(self, client):
-        """When youtrack.auth is not set in project config, skip authentication."""
+    def test_no_auth_config_returns_401(self, client):
+        """Auth is mandatory: no youtrack.auth in project config → 401 with an
+        actionable detail (the server binds 0.0.0.0, so a silently-open
+        webhook is not acceptable)."""
         c, mocks = client
-        # Override project config to have no auth
         mocks["poker_config"].return_value = {
             "agents": [
                 {"login": "planner", "skills": ["youtrack", "planner"]},
@@ -474,9 +478,64 @@ class TestWebhookAuthentication:
         }
         payload = _sample_payload(comment_text="@planner go")
         resp = c.post("/webhook/youtrack", json=payload)
+        assert resp.status_code == 401
+        assert "youtrack.auth" in resp.json()["detail"]
+
+    def test_auth_config_missing_token_key_returns_401(self, client):
+        """youtrack.auth present but without a token key → still 401.
+        A partial auth config is a misconfiguration, not an opt-out."""
+        c, mocks = client
+        mocks["poker_config"].return_value = {
+            "agents": [
+                {"login": "planner", "skills": ["youtrack", "planner"]},
+            ],
+            "youtrack": {"auth": {"header": "X-YouTrack-Token"}},
+        }
+        payload = _sample_payload(comment_text="@planner go")
+        resp = c.post("/webhook/youtrack", json=payload)
+        assert resp.status_code == 401
+        assert "youtrack.auth" in resp.json()["detail"]
+
+    def test_empty_token_disables_auth_opt_out(self, client):
+        """token explicitly "" is the documented opt-out: the request is
+        accepted (the server logs a loud one-time warning about it)."""
+        c, mocks = client
+        mocks["poker_config"].return_value = {
+            "agents": [
+                {"login": "planner", "skills": ["youtrack", "planner"]},
+            ],
+            "youtrack": {
+                "auth": {"header": "X-YouTrack-Token", "token": ""},
+            },
+        }
+        payload = _sample_payload(comment_text="@planner go")
+        resp = c.post("/webhook/youtrack", json=payload)
         assert resp.status_code == 200
         data = resp.json()
         assert data["status"] == "queued"
+
+    def test_non_ascii_header_value_rejects_not_500(self):
+        """A non-ASCII value in the auth header must yield a 401 rejection,
+        not a 500: compare_digest(str, str) raises TypeError on non-ASCII
+        input, and unauthenticated input (or a user-configured non-ASCII
+        secret) must never take the exception path."""
+        import poker.webhook as webhook_mod
+
+        class _FakeRequest:
+            # _verify_webhook_secret only reads request.headers
+            def __init__(self, headers):
+                self.headers = headers
+
+        for value in ("s\u00e9crit", "\u00e9" * 32):
+            ok, detail = webhook_mod._verify_webhook_secret(
+                {"youtrack": {"auth": {
+                    "header": WEBHOOK_SECRET_HEADER,
+                    "token": "test-webhook-secret",
+                }}},
+                _FakeRequest({WEBHOOK_SECRET_HEADER: value}),  # type: ignore[reportArgumentType]
+            )
+            assert not ok, f"non-ASCII header value {value!r} must be rejected"
+            assert detail == "Invalid or missing webhook secret"
 
 
 # -- Config validation tests -------------------------------------------------

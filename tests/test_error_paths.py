@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from poker.webhook import register_webhook_routes
+from poker.webhook import register_webhook_routes, WEBHOOK_SECRET_HEADER
 from poker.acp.client import ACPClient
 from poker import persistence as _persistence_mod
 
@@ -528,7 +528,7 @@ class TestCommentUpdatedEvent:
                 comment_text="@planner I updated my comment",
                 issue_id="PRI-100",
             )
-            resp = client.post("/webhook/youtrack", json=payload)
+            resp = client.post("/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: "test-webhook-secret"})
             assert resp.status_code == 200
             data = resp.json()
             assert data["status"] == "queued"
@@ -558,7 +558,7 @@ class TestCommentUpdatedEvent:
                 issue_id="PRI-200",
                 summary="Updated issue",
             )
-            resp = client.post("/webhook/youtrack", json=payload)
+            resp = client.post("/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: "test-webhook-secret"})
             assert resp.status_code == 200
 
             # Verify enqueue was called with correct arguments
@@ -582,7 +582,7 @@ class TestCommentUpdatedEvent:
                 author_login="bob",
                 issue_id="PRI-300",
             )
-            resp = client.post("/webhook/youtrack", json=payload)
+            resp = client.post("/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: "test-webhook-secret"})
             assert resp.status_code == 200
             data = resp.json()
             assert data["status"] == "queued"
@@ -613,7 +613,7 @@ class TestCommentUpdatedEvent:
                 author_login="planner",
                 issue_id="PRI-400",
             )
-            resp = client.post("/webhook/youtrack", json=payload)
+            resp = client.post("/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: "test-webhook-secret"})
             assert resp.status_code == 200
             data = resp.json()
             assert data["status"] == "ignored"
@@ -632,7 +632,7 @@ class TestCommentUpdatedEvent:
                 comment_text="just updating the description",
                 issue_id="PRI-500",
             )
-            resp = client.post("/webhook/youtrack", json=payload)
+            resp = client.post("/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: "test-webhook-secret"})
             assert resp.status_code == 200
             data = resp.json()
             assert data["status"] == "ignored"
@@ -661,7 +661,7 @@ class TestCommentUpdatedEvent:
                 comment_text="@planner updated this",
                 issue_id="PRI-600",
             )
-            resp = client.post("/webhook/youtrack", json=payload)
+            resp = client.post("/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: "test-webhook-secret"})
             assert resp.status_code == 200
             assert mock_worker.call_count == 1
             assert mock_worker.call_args[0][0] == "PRI"

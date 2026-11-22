@@ -64,7 +64,7 @@ tests/                    # Test suite
 
 ### `poker/webhook.py` — YouTrack webhook handler
 - Handles `POST /webhook/youtrack`
-- Validates webhook secret (HMAC)
+- Validates the webhook shared secret (constant-time compare; auth is mandatory — see README)
 - Filters to `commentAdded` and `commentUpdated` events only
 - Scans comments for `@agent_login` mentions (case-insensitive, word-boundary)
 - Skips self-mentions (loop prevention)

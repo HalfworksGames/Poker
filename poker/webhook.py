@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 
 logger = get_logger("poker.webhook")
 
-_secret_warning_logged = False
+_auth_disabled_warned = False
 
 COMMENT_EVENTS = {"commentAdded", "commentUpdated"}
 DEFAULT_WEBHOOK_HEADER = "X-YouTrack-Token"
@@ -34,24 +34,57 @@ WEBHOOK_SECRET_HEADER = DEFAULT_WEBHOOK_HEADER
 def _verify_webhook_secret(
     project_config: dict | None,
     request: Request,
-) -> bool:
-    """Verify a secret token against the project-local ``youtrack.auth`` config."""
-    auth_config = (project_config or {}).get("youtrack", {}).get("auth") or {}
-    header = auth_config.get("header", DEFAULT_WEBHOOK_HEADER)
-    token = auth_config.get("token", "")
+) -> tuple[bool, str]:
+    """Verify a request against the project-local ``youtrack.auth`` config.
 
-    if not token:
-        global _secret_warning_logged
-        if not _secret_warning_logged:
-            _secret_warning_logged = True
+    Returns ``(ok, detail)``; *detail* explains a rejection and is only
+    meaningful when *ok* is False.
+
+    Three branches:
+
+    - ``youtrack.auth`` absent, or the ``token`` key missing → rejected
+      (401). Auth is mandatory: this server binds 0.0.0.0, so a silently
+      open webhook would let anyone who can reach the port trigger agent
+      runs.
+    - ``token`` explicitly ``""`` → accepted, with a loud one-time warning.
+      An empty token is the user's explicit "I'm ok with no auth" choice —
+      it is deliberately distinct from an absent one.
+    - non-empty ``token`` → constant-time compare against the header.
+    """
+    auth_config = (project_config or {}).get("youtrack", {}).get("auth")
+    if not isinstance(auth_config, dict) or "token" not in auth_config:
+        return False, (
+            "Webhook auth is not configured — set youtrack.auth "
+            "(header + token) in .poker.user.json"
+        )
+
+    token = auth_config["token"]
+
+    if token == "":
+        global _auth_disabled_warned
+        if not _auth_disabled_warned:
+            _auth_disabled_warned = True
             logger.warning(
-                "Webhook auth not configured — skipping authentication "
-                "(set youtrack.auth in .poker.user.json)",
+                "Webhook auth is EXPLICITLY DISABLED (youtrack.auth.token is "
+                "empty) — every request that can reach this server can "
+                "trigger agent runs. Set youtrack.auth.token to enable "
+                "authentication."
             )
-        return True
+        return True, ""
 
+    if not isinstance(token, str):
+        logger.warning("youtrack.auth.token is not a string — rejecting webhook request")
+        return False, "Invalid or missing webhook secret"
+
+    header = auth_config.get("header", DEFAULT_WEBHOOK_HEADER)
     request_header = request.headers.get(header, "")
-    return hmac.compare_digest(request_header, token)
+    # Compare UTF-8 bytes: compare_digest(str, str) raises TypeError on
+    # non-ASCII input (a user-configured non-ASCII secret, or malformed
+    # raw-socket header bytes), which would 500 every webhook delivery.
+    # Encoding never raises — both sides are str by construction here.
+    if hmac.compare_digest(request_header.encode("utf-8"), token.encode("utf-8")):
+        return True, ""
+    return False, "Invalid or missing webhook secret"
 
 
 def _scan_mentions(comment_text: str, agent_logins: list[str]) -> list[str]:
@@ -120,8 +153,9 @@ async def handle_youtrack_webhook(request: Request):
         )
 
     # Authenticate the request against project-local youtrack.auth
-    if not _verify_webhook_secret(project_config, request):
-        raise HTTPException(status_code=401, detail="Invalid or missing webhook secret")
+    auth_ok, auth_detail = _verify_webhook_secret(project_config, request)
+    if not auth_ok:
+        raise HTTPException(status_code=401, detail=auth_detail)
 
     # Only comments are actionable — drop everything else silently
     if event not in COMMENT_EVENTS:
