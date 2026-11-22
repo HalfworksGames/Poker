@@ -105,18 +105,45 @@ async def lifespan(_app: FastAPI):
     command = config.get("acp", {}).get("command", ["kimi", "acp"])
     timeout = config.get("acp", {}).get("timeout", 300.0)
 
-    # Load .poker.user.json from the first project to get agent tokens.
+    # Load agent tokens from EVERY project's .poker.user.json and merge them.
+    # Agents are usually shared across projects; the first project in config
+    # order always wins.  On a token conflict:
+    #   - same YouTrack instance (same/unknown base_url)  -> drift: warn loudly
+    #   - different instances                              -> legitimate (agents
+    #     hold per-instance tokens): info log only, no drift alarm
     agent_tokens: dict[str, str] = {}
+    token_source: dict[str, tuple[str, str | None]] = {}
     for pid, ppath in projects.items():
         user_config = _load_user_config(ppath)
-        if user_config and "agents" in user_config:
-            for agent in user_config["agents"]:
-                login = agent.get("login", "").lower()
-                token = agent.get("token", "")
-                if login and token:
-                    agent_tokens[login] = token
-        # Only use first project's user config for tokens (agents are shared)
-        break
+        if not (user_config and "agents" in user_config):
+            continue
+        base_url = (user_config.get("youtrack") or {}).get("base_url")
+        for agent in user_config["agents"]:
+            login = agent.get("login", "").lower()
+            token = agent.get("token", "")
+            if not login or not token:
+                continue
+            if login in agent_tokens:
+                if agent_tokens[login] != token:
+                    src_pid, src_url = token_source[login]
+                    if src_url == base_url:
+                        logger.warning(
+                            "Agent token conflict for '%s': projects '%s' and '%s' "
+                            "point at the same YouTrack instance but define "
+                            "different tokens — keeping the one from '%s' (first in "
+                            "config order). Make the tokens consistent.",
+                            login, src_pid, pid, src_pid,
+                        )
+                    else:
+                        logger.info(
+                            "Agent '%s' has different tokens in '%s' and '%s' "
+                            "(different YouTrack instances) — using the one from "
+                            "'%s' (first in config order).",
+                            login, src_pid, pid, src_pid,
+                        )
+                continue
+            agent_tokens[login] = token
+            token_source[login] = (pid, base_url)
 
     # Collect all unique agents across projects.
     agent_clients: dict[str, tuple[str, str | None]] = {}
