@@ -118,7 +118,24 @@ class ACPClient:
     # -- internal helpers ---------------------------------------------------
 
     async def _read_loop(self) -> None:
-        """Read JSON-RPC responses/notifications from stdout."""
+        """Read JSON-RPC responses, notifications and server requests from stdout.
+
+        Classification:
+        * no id               → notification: no response expected
+        * id + method         → server→client request (e.g.
+          ``session/request_permission``, ``fs/read_text_file``): answered
+          with a JSON-RPC "Method not implemented" error so the agent does
+          not sit waiting for a reply and hang the in-flight prompt for the
+          full request timeout.  Per JSON-RPC 2.0, id + method is *always*
+          a request — the method check must come before id resolution,
+          because a server may reuse a pending client id for its own
+          request (two independent counters both starting at 1), and
+          resolving the future on it would mark the prompt completed with
+          an empty result before the real response arrives
+        * id in pending       → resolves the pending future
+        * id, no method, not pending → stale/foreign response: logged and
+          dropped
+        """
         assert self._process is not None and self._process.stdout is not None
         while True:
             line = await self._process.stdout.readline()
@@ -128,18 +145,42 @@ class ACPClient:
                 message = json.loads(line.decode("utf-8"))
             except (json.JSONDecodeError, UnicodeDecodeError):
                 continue
-            req_id = message.get("id")
-            if req_id and req_id in self._pending_responses:
-                future = self._pending_responses[req_id]
+            if "id" not in message:
+                # Notification — nothing to answer.
+                continue
+            if "method" in message:
+                logger.warning(
+                    "Unhandled ACP server request '%s' (id=%s) — replying with Method not implemented",
+                    message["method"], message["id"],
+                )
+                await self._send_error_response(message["id"], -32601, f"Method not implemented: {message['method']}")
+            elif message["id"] in self._pending_responses:
+                future = self._pending_responses[message["id"]]
                 if not future.done():
                     if "error" in message:
                         future.set_exception(Exception(message["error"]))
                     else:
                         future.set_result(message.get("result", {}))
-            elif not req_id:
-                continue
             else:
-                continue
+                logger.warning(
+                    "Dropping ACP message with unknown id=%s (no pending request)", message["id"],
+                )
+
+    async def _send_error_response(self, req_id: int, code: int, message: str) -> None:
+        """Send a JSON-RPC error response to a server→client request.
+
+        Written without taking ``self._lock``: a single ``write()`` call
+        appends one complete line to the stream buffer atomically, so line
+        framing stays intact even when ``_request`` writes concurrently.
+        """
+        assert self._process is not None and self._process.stdin is not None
+        payload = {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
+        try:
+            self._process.stdin.write((json.dumps(payload) + "\n").encode("utf-8"))
+            await self._process.stdin.drain()
+        except (ConnectionResetError, BrokenPipeError, AttributeError):
+            # Subprocess already gone — nothing to answer.
+            pass
 
     async def _notification(self, method: str, params: dict | None = None) -> None:
         """Send a JSON-RPC notification (no response expected)."""

@@ -416,6 +416,92 @@ class TestACPErrorPaths:
 # commentUpdated Event Tests
 # ---------------------------------------------------------------------------
 
+class TestReadLoopClassification:
+    """_read_loop must classify every JSON-RPC message: known ids resolve
+    their future, server→client requests get an error reply (so the agent
+    can't hang waiting for one), and everything else is logged, not the
+    cause of a silent hang."""
+
+    @staticmethod
+    def _make_acp(lines: list[bytes]):
+        from unittest.mock import AsyncMock, MagicMock
+
+        from poker.acp.client import ACPClient
+
+        acp = ACPClient(["kimi", "acp"])
+        process = MagicMock()
+        process.stdout.readline = AsyncMock(side_effect=list(lines))
+        process.stdin.write = MagicMock()
+        process.stdin.drain = AsyncMock()
+        acp._process = process
+        return acp, process
+
+    @pytest.mark.asyncio
+    async def test_server_request_gets_error_reply(self):
+        acp, process = self._make_acp([
+            b'{"jsonrpc": "2.0", "id": 7, "method": "session/request_permission", "params": {}}\n',
+            b'{"jsonrpc": "2.0", "id": 0, "method": "fs/read_text_file", "params": {}}\n',
+            b'',
+        ])
+        await acp._read_loop()
+
+        written = [w.args[0] for w in process.stdin.write.call_args_list]
+        # Both server requests — including the id=0 one — get an error reply.
+        assert len(written) == 2
+        replies = [json.loads(line) for line in written]
+        assert [r["id"] for r in replies] == [7, 0]
+        assert all(r["error"]["code"] == -32601 for r in replies)
+        assert all(r["jsonrpc"] == "2.0" for r in replies)
+
+    @pytest.mark.asyncio
+    async def test_unknown_response_and_notification_are_dropped_not_answered(self):
+        acp, process = self._make_acp([
+            b'{"jsonrpc": "2.0", "id": 99}\n',
+            b'{"jsonrpc": "2.0", "method": "notifications/agent_message", "params": {}}\n',
+            b'',
+        ])
+        await acp._read_loop()
+        # Nothing to answer — no writes at all.
+        process.stdin.write.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_known_id_still_resolves_future(self):
+        acp, process = self._make_acp([
+            b'{"jsonrpc": "2.0", "id": 1, "result": {"sessionId": "s1"}}\n',
+            b'',
+        ])
+        future = asyncio.get_running_loop().create_future()
+        acp._pending_responses[1] = future
+        await acp._read_loop()
+        assert future.result() == {"sessionId": "s1"}
+        process.stdin.write.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_server_request_with_colliding_id_does_not_resolve_future(self):
+        """A server→client request that reuses a pending client id (two
+        independent counters both starting at 1 — the common implementation)
+        must be answered with an error reply, and the pending future must
+        only resolve when the real response arrives.  Per JSON-RPC 2.0 a
+        message with both id and method is a request, never a response."""
+        acp, process = self._make_acp([
+            b'{"jsonrpc": "2.0", "id": 1, "method": "session/request_permission", "params": {}}\n',
+            b'{"jsonrpc": "2.0", "id": 1, "result": {"stopReason": "end_turn"}}\n',
+            b'',
+        ])
+        future = asyncio.get_running_loop().create_future()
+        acp._pending_responses[1] = future
+        await acp._read_loop()
+
+        # The colliding request got an error reply, not a resolution.
+        written = [json.loads(w.args[0]) for w in process.stdin.write.call_args_list]
+        assert len(written) == 1
+        assert written[0]["id"] == 1
+        assert written[0]["error"]["code"] == -32601
+        # The real response (same id, no method) resolves the future.
+        assert future.done()
+        assert future.result() == {"stopReason": "end_turn"}
+
+
 class TestCommentUpdatedEvent:
     """Verify that the commentUpdated event is handled the same as commentAdded."""
 
