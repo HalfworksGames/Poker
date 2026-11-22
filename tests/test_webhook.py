@@ -208,6 +208,131 @@ class TestAgentMentionRouting:
         data = resp.json()
         assert data["status"] == "queued"
 
+    def test_multi_agent_dispatch_follows_mention_order(self, client):
+        """Dispatch order must follow each mention's first occurrence in the
+        comment text (first occurrence wins), not the arbitrary order in which
+        a set of logins is iterated — that order changed per process restart."""
+        c, mocks = client
+        # agents[] lists planner before alice; the comment mentions alice first.
+        payload = _sample_payload(
+            comment_text="@alice please review, then @planner please plan",
+            author_login="bob",
+        )
+        resp = c.post("/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: WEBHOOK_SECRET})
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["status"] == "queued"
+        assert [r["role"] for r in data["roles"]] == ["alice", "planner"]
+        # enqueue must happen in the same order — FIFO queue ids decide execution
+        assert [call.args[2] for call in mocks["enqueue"].call_args_list] == ["alice", "planner"]
+
+    def test_mention_boundaries_no_false_positives(self, client):
+        """Strict mention boundaries: an email address must not dispatch
+        @alice; a hyphenated login @planner-x must not also dispatch the
+        shorter @planner; a suffixed token @alice_x must not match @alice."""
+        c, mocks = client
+        mocks["poker_config"].return_value = {
+            "agents": [
+                {"login": "planner", "skills": []},
+                {"login": "planner-x", "skills": []},
+                {"login": "alice", "skills": []},
+            ],
+            "youtrack": {"auth": {"header": "X-YouTrack-Token", "token": "test-webhook-secret"}},
+        }
+
+        # 1. email address must not dispatch anyone
+        resp = c.post(
+            "/webhook/youtrack",
+            json=_sample_payload(comment_text="mail@alice.com please", author_login="bob"),
+            headers={WEBHOOK_SECRET_HEADER: WEBHOOK_SECRET},
+        )
+        assert resp.status_code == 200
+        assert resp.json()["status"] == "ignored"
+
+        # 2. @planner-x dispatches only planner-x, not the shorter @planner
+        resp = c.post(
+            "/webhook/youtrack",
+            json=_sample_payload(comment_text="cc @planner-x please", author_login="bob"),
+            headers={WEBHOOK_SECRET_HEADER: WEBHOOK_SECRET},
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["status"] == "queued"
+        assert [r["role"] for r in data["roles"]] == ["planner-x"]
+
+        # 3. suffixed token must not match @alice
+        resp = c.post(
+            "/webhook/youtrack",
+            json=_sample_payload(comment_text="see @alice_x for details", author_login="bob"),
+            headers={WEBHOOK_SECRET_HEADER: WEBHOOK_SECRET},
+        )
+        assert resp.status_code == 200
+        assert resp.json()["status"] == "ignored"
+
+        # 4. period-terminated mention (end of sentence) MUST dispatch —
+        # the lookahead must not treat '.' as a login-boundary character
+        resp = c.post(
+            "/webhook/youtrack",
+            json=_sample_payload(comment_text="thanks @alice.", author_login="bob"),
+            headers={WEBHOOK_SECRET_HEADER: WEBHOOK_SECRET},
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["status"] == "queued"
+        assert [r["role"] for r in data["roles"]] == ["alice"]
+
+    def test_partial_enqueue_failure_reports_errors_but_keeps_queued(self, client):
+        """Partial DB failure: successful enqueues still dispatch; the failed
+        ones are reported in the response instead of vanishing."""
+        c, mocks = client
+
+        async def flaky(project_id, ticket_id, agent_login, prompt, status="pending"):
+            return -1 if agent_login == "planner" else 1
+
+        mocks["enqueue"].side_effect = flaky
+        payload = _sample_payload(comment_text="@alice and @planner go", author_login="bob")
+        resp = c.post("/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: WEBHOOK_SECRET})
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["status"] == "queued"
+        assert [r["role"] for r in data["roles"]] == ["alice"]
+        assert data["errors"] == ["planner"]
+        assert mocks["worker"].call_count == 1
+
+    def test_scans_all_comments_not_just_first(self, client):
+        """Multi-comment payloads: every comment is scanned, and the prompt
+        for a mention carries the text of the comment it came from."""
+        c, mocks = client
+        payload = _sample_payload(comment_text="no agent here")
+        payload["comments"].append(
+            {
+                "text": "@planner fix the thing in this second comment",
+                "author": {"login": "bob", "fullName": "Alice Admin"},
+            }
+        )
+        resp = c.post("/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: WEBHOOK_SECRET})
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["status"] == "queued"
+        assert [r["role"] for r in data["roles"]] == ["planner"]
+        prompt = mocks["enqueue"].call_args[0][3]
+        assert "> @planner fix the thing in this second comment" in prompt
+        assert "no agent here" not in prompt
+
+    def test_enqueue_failure_returns_500_and_skips_worker(self, client):
+        """enqueue_event returns -1 on DB failure: the webhook must not start
+        the worker nor report the event as queued (a 200 would drop it
+        silently and stop YouTrack from retrying)."""
+        c, mocks = client
+        mocks["enqueue"].return_value = -1
+        payload = _sample_payload(comment_text="@alice go", author_login="bob")
+        resp = c.post("/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: WEBHOOK_SECRET})
+        assert resp.status_code == 500
+        data = resp.json()
+        assert data["status"] == "error"
+        assert data["errors"] == ["alice"]
+        assert mocks["worker"].call_count == 0
+
 
 # -- Enqueue and prompt tests ------------------------------------------------
 

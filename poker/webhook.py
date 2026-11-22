@@ -54,6 +54,38 @@ def _verify_webhook_secret(
     return hmac.compare_digest(request_header, token)
 
 
+def _scan_mentions(comment_text: str, agent_logins: list[str]) -> list[str]:
+    """Return the agent logins mentioned in *comment_text*, in order of first
+    occurrence (earliest mention in the text wins; stable across restarts —
+    set iteration order is not).
+
+    Matching is case-insensitive with strict boundaries: the lookbehind
+    rejects word/dot/hyphen neighbours (so an email local part does not
+    dispatch), and the lookahead rejects word/hyphen neighbours (so
+    ``@planner`` does not also dispatch on ``@planner-x``) while allowing
+    sentence punctuation such as ``@alice.`` at end of sentence.
+    """
+    mentioned: list[str] = []
+    seen: set[str] = set()
+    if agent_logins:
+        positions: list[tuple[int, str]] = []
+        for login in agent_logins:
+            match = re.search(
+                rf'(?<![\w.-])@{re.escape(login)}(?![\w-])',
+                comment_text,
+                re.IGNORECASE,
+            )
+            if match:
+                positions.append((match.start(), login))
+        positions.sort(key=lambda item: (item[0], item[1]))
+        for _, login in positions:
+            lower = login.lower()
+            if lower not in seen:
+                seen.add(lower)
+                mentioned.append(login)
+    return mentioned
+
+
 async def handle_youtrack_webhook(request: Request):
     payload = await request.json()
 
@@ -100,11 +132,6 @@ async def handle_youtrack_webhook(request: Request):
     if not comments:
         return JSONResponse(content={"status": "ignored", "reason": "no comments", "event": event})
 
-    comment      = comments[0]
-    comment_text = comment.get("text", "")
-    author_login = comment.get("author", {}).get("login", "")
-    author_name  = comment.get("author", {}).get("fullName", "Unknown")
-
     # Collect all known agent logins from agents[] list
     agent_logins = set()
     for agent in project_config.get("agents", []):
@@ -113,31 +140,30 @@ async def handle_youtrack_webhook(request: Request):
             agent_logins.add(login.lower())
     agent_logins = list(agent_logins)
 
-    # Scan for @<agent_login> mentions (case-insensitive word-boundary match)
-    # Use list + seen set to preserve mention order (first occurrence wins)
-    mentioned_logins: list[str] = []
-    seen_logins: set[str] = set()
-    if agent_logins:
-        for login in agent_logins:
-            if re.search(rf'@{re.escape(login)}\b', comment_text, re.IGNORECASE):
-                lower = login.lower()
-                if lower not in seen_logins:
-                    seen_logins.add(lower)
-                    mentioned_logins.append(login)
-
-    if not mentioned_logins:
-        return JSONResponse(content={"status": "ignored", "reason": "no agent mentioned", "event": event})
-
-    # Dispatch one event per mentioned agent (excluding the comment author)
+    # Dispatch one event per (comment, mentioned agent) pair — every comment
+    # in the payload is scanned, not just comments[0].
     queued_agents = []
-    for mentioned_login in mentioned_logins:
-        # Skip if the mentioned agent is the comment author (loop prevention)
-        if mentioned_login == author_login.lower():
-            logger.info("Dropping %s — %s is the comment author", event, mentioned_login)
-            continue
+    enqueue_errors: list[str] = []
+    any_mentioned = False
+    for comment in comments:
+        comment_text = comment.get("text", "")
+        author_login = comment.get("author", {}).get("login", "")
+        author_name = comment.get("author", {}).get("fullName", "Unknown")
 
-        agent_result = resolve_agent(project_config, mentioned_login)
-        if agent_result:
+        mentioned_logins = _scan_mentions(comment_text, agent_logins)
+        if not mentioned_logins:
+            continue
+        any_mentioned = True
+
+        for mentioned_login in mentioned_logins:
+            # Skip if the mentioned agent is the comment author (loop prevention)
+            if mentioned_login == author_login.lower():
+                logger.info("Dropping %s — %s is the comment author", event, mentioned_login)
+                continue
+
+            agent_result = resolve_agent(project_config, mentioned_login)
+            if not agent_result:
+                continue
             agent_login, skills = agent_result
             prompt = format_mention_prompt(
                 timestamp=timestamp,
@@ -151,6 +177,16 @@ async def handle_youtrack_webhook(request: Request):
                 agent_login=agent_login,
             )
             queue_id = await enqueue_event(project_id, issue_id, agent_login, prompt, "pending")
+            if queue_id < 0:
+                # enqueue_event swallows DB errors and returns -1 — surface
+                # the failure instead of logging "Enqueued event -1" and
+                # dropping the event silently.
+                logger.error(
+                    "Failed to enqueue event for %s (%s/%s) — DB error; not dispatching",
+                    agent_login, issue_id, project_id,
+                )
+                enqueue_errors.append(agent_login)
+                continue
             logger.info("Enqueued event %s for %s (project=%s, agent=%s)", queue_id, issue_id, project_id, agent_login)
             queued_agents.append({"role": agent_login, "queue_id": queue_id})
 
@@ -159,12 +195,30 @@ async def handle_youtrack_webhook(request: Request):
         acp_session_manager = get_acp_dependencies()
         asyncio.create_task(start_queue_worker(project_id, acp_session_manager=acp_session_manager))
 
+    if queued_agents:
+        status, reason = "queued", None
+    elif enqueue_errors:
+        # Nothing was persisted. Return 500 so YouTrack retries the webhook;
+        # answering 200 here would drop the event silently.
+        return JSONResponse(status_code=500, content={
+            "status": "error",
+            "event": event,
+            "issue": issue_id,
+            "reason": "enqueue failed (DB error) — event was not queued",
+            "errors": enqueue_errors,
+        })
+    elif any_mentioned:
+        status, reason = "ignored", "all mentioned agents are the comment author"
+    else:
+        status, reason = "ignored", "no agent mentioned"
+
     return JSONResponse(content={
-        "status": "queued" if queued_agents else "ignored",
+        "status": status,
         "event": event,
         "issue": issue_id,
         "roles": queued_agents,
-        "reason": "all mentioned agents are the comment author" if not queued_agents else None,
+        "reason": reason,
+        "errors": enqueue_errors or None,
         "project_path": project_path,
     })
 
