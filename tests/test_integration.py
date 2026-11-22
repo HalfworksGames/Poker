@@ -206,7 +206,7 @@ class TestGoldenPath:
         mocks["acp"].send_prompt.assert_called_once()
         prompt_arg = mocks["acp"].send_prompt.call_args[0][0]
         assert "@alice please fix the login bug" in prompt_arg
-        assert "Agent:" in prompt_arg
+        assert "Agent (you): alice" in prompt_arg
         assert "alice" in prompt_arg
 
         # --- Step 7: Verify session was persisted to DB ---

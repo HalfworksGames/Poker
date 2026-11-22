@@ -66,6 +66,10 @@ class ACPClient:
         env = {**os.environ}
         if self._token:
             env["YOUTRACK_AGENT_TOKEN"] = self._token
+        else:
+            # Never let a token-less agent inherit a token from the host env —
+            # it would silently authenticate to YouTrack as someone else.
+            env.pop("YOUTRACK_AGENT_TOKEN", None)
 
         self._process = await asyncio.create_subprocess_exec(
             *self._command,

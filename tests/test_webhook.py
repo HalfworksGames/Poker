@@ -248,7 +248,8 @@ class TestEnqueueAndPrompt:
         resp = c.post("/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: WEBHOOK_SECRET})
 
         prompt = mocks["enqueue"].call_args[0][3]
-        assert "User @bob mentioned you in a comment:" in prompt
+        assert "You were mentioned in a YouTrack comment." in prompt
+        assert "User @bob wrote:" in prompt
 
     def test_prompt_contains_comment(self, client):
         c, mocks = client
