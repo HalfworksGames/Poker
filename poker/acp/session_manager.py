@@ -89,14 +89,18 @@ class SessionManager:
 
     async def get_or_create_acp_session(
         self, project_id: str, ticket_id: str, agent_login: str,
-    ) -> ACPClient:
+    ) -> tuple[ACPClient, str]:
         """Return the ACP client for *agent_login* and ensure a session exists.
 
         Looks up the correct ACPClient from *agent_clients* based on the agent.
         Creates a new ACP session (or loads an existing one) for the
         ``(project_id, ticket_id, agent_login)`` tuple.
 
-        Returns the ACPClient that owns the session.
+        Returns ``(client, acp_session_id)``.  The session ID is handed back
+        explicitly so callers can pass it to ``send_prompt`` instead of
+        relying on the client's mutable current-session field — one client is
+        shared across projects, and an interleaved run could otherwise
+        clobber that field and reroute this run's prompt.
         """
         # The client registry is keyed by lowercase login; normalize
         # defensively so original-case callers (e.g. queue rows written
@@ -113,11 +117,11 @@ class SessionManager:
             # Check in-memory first (fast path during active runs).
             existing = await get_existing_session(project_id, ticket_id, agent_login)
             if existing and existing in self.active_sessions:
-                return client
+                return client, existing
             if existing:
                 # DB has a session but agent is idle — load it into the client.
                 acp_id = await client.create_session(session_id=existing, project_id=project_id)
-                return client
+                return client, acp_id
 
             # No existing session — create a new one and persist it.
             acp_id = await client.create_session(project_id=project_id)
@@ -127,7 +131,7 @@ class SessionManager:
                 )
             except Exception:
                 logger.exception("Failed to persist session %s for %s (%s/%s)", acp_id, ticket_id, project_id, agent_login)
-            return client
+            return client, acp_id
 
     def get_active_client(self, acp_session_id: str) -> ACPClient | None:
         """Return the active ACP client for a session, or *None*."""

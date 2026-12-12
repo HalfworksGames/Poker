@@ -580,10 +580,88 @@ class TestSessionManagerLoginNormalization:
         mock_acp = _make_mock_acp()
         sm.agent_clients["planner"] = mock_acp  # registry keyed lowercase, as in production
 
-        client = await sm.get_or_create_acp_session("PRI", "PRI-900", "Planner")
+        client, session_id = await sm.get_or_create_acp_session("PRI", "PRI-900", "Planner")
         assert client is mock_acp
 
-        # The session is persisted under the normalized login
+        # The session is persisted under the normalized login, and the ID
+        # handed back to the caller is the persisted one.
         from poker.persistence import get_existing_session
         acp_id = await get_existing_session("PRI", "PRI-900", "planner")
-        assert acp_id
+        assert acp_id == session_id
+
+
+# ---------------------------------------------------------------------------
+# Regression test: shared-agent session crosstalk (PKR-65)
+# ---------------------------------------------------------------------------
+
+class TestSharedAgentSessionCrosstalk:
+    """An agent listed in two projects' configs shares a single ACP client,
+    and the per-project locks only serialize runs *within* one project — the
+    two runs interleave on the same client.
+
+    The client used to keep a single mutable ``_acp_session_id`` field that
+    ``create_session`` overwrote and ``send_prompt`` read at call time, so
+    ticket A's prompt could be sent into ticket B's conversation whenever B
+    acquired its session in between.  The fix threads the session ID
+    explicitly: ``get_or_create_acp_session`` returns ``(client, session_id)``
+    and ``send_prompt`` takes the ID as an argument.
+    """
+
+    @pytest.mark.asyncio
+    async def test_send_prompt_targets_requested_session_after_clobber(self, db_path):
+        """With both tickets' sessions acquired on the shared client, A's
+        prompt must still be routed to A's session — not to the client's
+        current-session field, which B's create_session overwrote."""
+        acp = ACPClient(["kimi", "acp"], agent_login="planner")
+        requests: list[tuple[str, dict]] = []
+        counter = count(1)
+
+        async def fake_request(method, params=None):
+            requests.append((method, dict(params or {})))
+            return {"sessionId": f"acp_sess_{next(counter)}"}
+
+        acp._request = fake_request  # only the subprocess boundary is faked
+
+        sm = SessionManager(db_path)
+        sm.agent_clients["planner"] = acp
+
+        with patch("poker.acp.client.get_config", return_value={"projects": {}}):
+            # Ticket A (project A) acquires its session…
+            _, sess_a = await sm.get_or_create_acp_session("PRJ-A", "A-1", "planner")
+            # …then ticket B (project B) interleaves on the same shared
+            # client and clobbers the client's current-session state.
+            _, sess_b = await sm.get_or_create_acp_session("PRJ-B", "B-1", "planner")
+
+        assert sess_a != sess_b
+        # The client now points at B's conversation — the exact state that
+        # used to reroute A's prompt into B's ticket.
+        assert acp.acp_session_id == sess_b
+
+        await acp.send_prompt("work on ticket A", sess_a)
+
+        prompts = [params for (method, params) in requests if method == "session/prompt"]
+        assert len(prompts) == 1
+        assert prompts[0]["sessionId"] == sess_a
+        assert prompts[0]["sessionId"] != sess_b
+
+    @pytest.mark.asyncio
+    async def test_run_agent_sends_acquired_session_id(self, db_path):
+        """run_agent must send the prompt under the session ID it acquired —
+        not under the client's mutable current-session field, which an
+        interleaved run for another project could have overwritten."""
+        from poker.main import run_agent
+        from poker.persistence import get_existing_session
+
+        sm = SessionManager(db_path)
+        acp = _make_mock_acp()
+        sm.agent_clients["planner"] = acp
+        # Simulate the clobbered state left by an interleaved run.
+        acp._acp_session_id = "sess_of_other_project"
+
+        await run_agent("A-1", "work on ticket A", "PRJ-A", "planner", acp_session_manager=sm)
+
+        acp.send_prompt.assert_called_once()
+        sent_session_id = acp.send_prompt.call_args.args[1]
+        persisted = await get_existing_session("PRJ-A", "A-1", "planner")
+        assert sent_session_id == persisted
+        assert sent_session_id != "sess_of_other_project"

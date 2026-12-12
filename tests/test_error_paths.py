@@ -213,21 +213,20 @@ class TestACPErrorPaths:
                 mock_process.terminate.assert_called()
 
     def test_send_prompt_without_session_raises(self):
-        """send_prompt should raise RuntimeError if no session has been created."""
+        """send_prompt should raise RuntimeError when given no session ID."""
         acp = ACPClient(["kimi", "acp"])
         with pytest.raises(RuntimeError, match="No ACP session"):
-            asyncio.run(acp.send_prompt("hello"))
+            asyncio.run(acp.send_prompt("hello", ""))
 
     def test_send_prompt_propagates_request_error(self):
         """send_prompt should propagate exceptions from the underlying _request call."""
         acp = ACPClient(["kimi", "acp"])
-        acp._acp_session_id = "test_session"
         acp._lock = asyncio.Lock()
 
         async def _coro():
             with patch.object(acp, "_request", side_effect=RuntimeError("agent error")):
                 try:
-                    await acp.send_prompt("hello")
+                    await acp.send_prompt("hello", "test_session")
                 except RuntimeError as exc:
                     return str(exc)
             return None

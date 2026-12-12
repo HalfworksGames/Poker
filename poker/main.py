@@ -72,13 +72,13 @@ async def run_agent(
         raise RuntimeError("ACP session manager not initialised — call init_acp() first")
 
     # Get or create an ACP session for this (project, ticket, agent) tuple.
-    # This returns the correct ACPClient for the agent.
-    client = await acp_session_manager.get_or_create_acp_session(
+    # This returns the correct ACPClient for the agent together with the
+    # session ID acquired for this run — threaded explicitly into
+    # send_prompt so an interleaved run sharing this client (an agent
+    # listed in two projects) cannot reroute the prompt.
+    client, acp_session_id = await acp_session_manager.get_or_create_acp_session(
         project_id, ticket_id, agent_login,
     )
-
-    # Determine which acp_session_id to use for active tracking.
-    acp_session_id = client.acp_session_id or str(id(client))
 
     logger.debug("--- PROMPT (ACP session %s) ---\n%s\n------------------------------------------------", acp_session_id, prompt)
 
@@ -86,7 +86,7 @@ async def run_agent(
     acp_session_manager.register_active(acp_session_id, client)
 
     try:
-        await client.send_prompt(prompt)
+        await client.send_prompt(prompt, acp_session_id)
     finally:
         await update_session_active(project_id, ticket_id, agent_login, acp_session_id)
         acp_session_manager.unregister_active(acp_session_id)

@@ -280,11 +280,18 @@ class ACPClient:
         except Exception:
             logger.warning("session/set_mode failed — permission prompts may occur")
 
-    async def send_prompt(self, prompt: str) -> None:
-        """Send a prompt to the current session and wait for the agent to finish."""
-        if not self._acp_session_id:
+    async def send_prompt(self, prompt: str, session_id: str) -> None:
+        """Send a prompt to *session_id* and wait for the agent to finish.
+
+        The session ID is threaded in explicitly instead of read from the
+        client's mutable current-session field: one agent client is shared
+        across projects, so an interleaved run for another ticket can
+        overwrite that field between acquire and send — which would route
+        this prompt into the wrong ticket's conversation.
+        """
+        if not session_id:
             raise RuntimeError("No ACP session — call create_session() first")
         await self._request(
             self._PROMPT,
-            {"sessionId": self._acp_session_id, "prompt": [{"type": "text", "text": prompt}]},
+            {"sessionId": session_id, "prompt": [{"type": "text", "text": prompt}]},
         )
