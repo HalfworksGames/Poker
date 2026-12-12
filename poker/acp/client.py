@@ -7,6 +7,13 @@ from ..logging_config import get_logger
 
 logger = get_logger("acp.client")
 
+# asyncio's default 64 KB stream-reader limit makes ``readline`` raise
+# ``ValueError: Separator is found, but chunk is longer than limit`` on
+# long JSON-RPC lines (observed in production, PKR-59).  Allow lines up
+# to 16 MB; anything beyond that kills the reader loop, which now fails
+# pending requests fast instead of orphaning them.
+_STREAM_LIMIT = 16 * 1024 * 1024
+
 
 class ACPClient:
     """Lightweight async ACP client communicating with Kimi via subprocess stdio JSON-RPC.
@@ -77,6 +84,7 @@ class ACPClient:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             env=env,
+            limit=_STREAM_LIMIT,
         )
         assert self._process.stdin is not None
         assert self._process.stdout is not None
@@ -107,6 +115,15 @@ class ACPClient:
                 pass
             self._reader_task = None
 
+        # The reader's own exit sweeps pending futures when it runs; sweep
+        # again here to catch requests registered while termination was in
+        # progress (``_request`` callers run concurrently, unserialized —
+        # ``_lock`` only guards the write phase).  Once the subprocess is
+        # gone, later requests fail on the broken stdin instead.
+        self._fail_pending_responses(
+            "ACP connection lost — the client terminated the connection"
+        )
+
         if self._process and self._process.returncode is None:
             self._process.terminate()
             try:
@@ -116,6 +133,26 @@ class ACPClient:
                 await self._process.wait()
 
     # -- internal helpers ---------------------------------------------------
+
+    def _fail_pending_responses(self, message: str) -> None:
+        """Fail every not-yet-resolved pending request with *message*.
+
+        Called whenever the reader loop exits: once the reader is gone,
+        nobody will resolve in-flight futures, and their ``_request``
+        callers would hang until ``acp.timeout`` expires (up to hours in
+        production) while the drain loop holds the project lock.  Failing
+        them makes the crash visible immediately: ``send_prompt`` raises,
+        the queue marks the item failed, and the lock is released.
+
+        Futures that already completed — a normal response, or a
+        cancellation by ``wait_for``'s timeout — are left untouched, so a
+        crash can never overwrite a delivered result.
+        """
+        pending, self._pending_responses = self._pending_responses, {}
+        for req_id, future in pending.items():
+            if not future.done():
+                future.set_exception(RuntimeError(message))
+                logger.debug("Failed pending ACP request id=%s: %s", req_id, message)
 
     async def _read_loop(self) -> None:
         """Read JSON-RPC responses, notifications and server requests from stdout.
@@ -135,36 +172,56 @@ class ACPClient:
         * id in pending       → resolves the pending future
         * id, no method, not pending → stale/foreign response: logged and
           dropped
+
+        Whatever ends the loop — EOF, an unexpected exception (e.g. the
+        ``ValueError`` asyncio raises for lines over the stream limit,
+        PKR-59), or cancellation — fails all pending requests so no caller
+        is left waiting on a dead connection.
         """
         assert self._process is not None and self._process.stdout is not None
-        while True:
-            line = await self._process.stdout.readline()
-            if not line:
-                break  # EOF — subprocess exited
-            try:
-                message = json.loads(line.decode("utf-8"))
-            except (json.JSONDecodeError, UnicodeDecodeError):
-                continue
-            if "id" not in message:
-                # Notification — nothing to answer.
-                continue
-            if "method" in message:
-                logger.warning(
-                    "Unhandled ACP server request '%s' (id=%s) — replying with Method not implemented",
-                    message["method"], message["id"],
-                )
-                await self._send_error_response(message["id"], -32601, f"Method not implemented: {message['method']}")
-            elif message["id"] in self._pending_responses:
-                future = self._pending_responses[message["id"]]
-                if not future.done():
-                    if "error" in message:
-                        future.set_exception(Exception(message["error"]))
-                    else:
-                        future.set_result(message.get("result", {}))
-            else:
-                logger.warning(
-                    "Dropping ACP message with unknown id=%s (no pending request)", message["id"],
-                )
+        try:
+            while True:
+                line = await self._process.stdout.readline()
+                if not line:
+                    logger.warning("ACP subprocess stdout closed (EOF) — reader exiting")
+                    break
+                try:
+                    message = json.loads(line.decode("utf-8"))
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    continue
+                if "id" not in message:
+                    # Notification — nothing to answer.
+                    continue
+                if "method" in message:
+                    logger.warning(
+                        "Unhandled ACP server request '%s' (id=%s) — replying with Method not implemented",
+                        message["method"], message["id"],
+                    )
+                    await self._send_error_response(message["id"], -32601, f"Method not implemented: {message['method']}")
+                elif message["id"] in self._pending_responses:
+                    future = self._pending_responses[message["id"]]
+                    if not future.done():
+                        if "error" in message:
+                            future.set_exception(Exception(message["error"]))
+                        else:
+                            future.set_result(message.get("result", {}))
+                else:
+                    logger.warning(
+                        "Dropping ACP message with unknown id=%s (no pending request)", message["id"],
+                    )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            # The connection is unusable; report the crash and let the
+            # finally-block fail the pending requests.  Not re-raised: the
+            # failure is already delivered to the waiters, and re-raising
+            # would make a later ``close()`` re-raise it out of
+            # ``_terminate_process`` during teardown.
+            logger.exception("ACP reader loop crashed — failing pending requests")
+        finally:
+            self._fail_pending_responses(
+                "ACP connection lost — subprocess output stream ended before the request completed"
+            )
 
     async def _send_error_response(self, req_id: int, code: int, message: str) -> None:
         """Send a JSON-RPC error response to a server→client request.
@@ -201,28 +258,39 @@ class ACPClient:
             req_id = self._request_id
             future: asyncio.Future[dict] = asyncio.get_running_loop().create_future()
             self._pending_responses[req_id] = future
-            payload = {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "method": method,
-                "params": params or {},
-            }
-            request_line = json.dumps(payload) + "\n"
-            loop = self._write_loop or asyncio.get_running_loop()
-            assert self._process is not None and self._process.stdin is not None
-            self._process.stdin.write(request_line.encode("utf-8"))  # type: ignore[arg-type]
-            await self._process.stdin.drain()
+            try:
+                payload = {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": method,
+                    "params": params or {},
+                }
+                request_line = json.dumps(payload) + "\n"
+                loop = self._write_loop or asyncio.get_running_loop()
+                assert self._process is not None and self._process.stdin is not None
+                self._process.stdin.write(request_line.encode("utf-8"))  # type: ignore[arg-type]
+                await self._process.stdin.drain()
+            except BaseException:
+                # Cancellation or a broken stdin between registering the
+                # future and waiting on it: drop the registration so a
+                # later reader exit cannot fail an abandoned future.
+                self._pending_responses.pop(req_id, None)
+                raise
 
         # Release lock so _read_loop can process responses
         try:
             response = await asyncio.wait_for(future, timeout=self._timeout)
         except asyncio.TimeoutError:
+            # Drop this request's entry before terminating, so the fail-fast
+            # sweep in _terminate_process cannot touch it.  Other in-flight
+            # requests are failed there — they must not hang behind us.
             self._pending_responses.pop(req_id, None)
             logger.error("Request '%s' (id=%s) timed out — terminating subprocess", method, req_id)
             await self._terminate_process()
             raise RuntimeError(f"ACP request '{method}' (id={req_id}) timed out")
+        finally:
+            self._pending_responses.pop(req_id, None)
 
-        self._pending_responses.pop(req_id, None)
         if "error" in response:
             raise RuntimeError(f"ACP error {req_id}: {response['error']}")
         return response

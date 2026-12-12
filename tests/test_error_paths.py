@@ -385,6 +385,158 @@ class TestACPErrorPaths:
 # commentUpdated Event Tests
 # ---------------------------------------------------------------------------
 
+class TestReaderExitFailsPendingRequests:
+    """When the reader loop exits — subprocess EOF, a crashed read loop
+    (e.g. the 64 KB readline ValueError of PKR-59), or termination — every
+    pending request must fail fast instead of hanging until acp.timeout
+    (hours in production) while the drain loop holds the project lock."""
+
+    @staticmethod
+    def _make_client(readline):
+        """Build an ACPClient with mocked stdio and the given readline behaviour."""
+        acp = ACPClient(["kimi", "acp"], timeout=30)
+        mock_process = MagicMock()
+        mock_process.stdin = MagicMock()
+        mock_process.stdin.write = MagicMock()
+        mock_process.stdin.drain = AsyncMock()
+        mock_process.stdout = MagicMock()
+        mock_process.stdout.readline = readline
+        mock_process.returncode = None
+        mock_process.wait = AsyncMock()
+        acp._process = mock_process
+        acp._write_loop = asyncio.get_running_loop()
+        acp._lock = asyncio.Lock()
+        acp._reader_task = asyncio.create_task(acp._read_loop())
+        return acp, mock_process
+
+    @staticmethod
+    async def _wait_for_registration(acp, expect=1):
+        """Yield until *expect* request futures are registered."""
+        for _ in range(200):
+            if len(acp._pending_responses) >= expect:
+                return
+            await asyncio.sleep(0.01)
+        raise AssertionError("request future was never registered")
+
+    @pytest.mark.asyncio
+    async def test_eof_fails_pending_request_fast(self):
+        """A subprocess dying mid-request (EOF) fails the pending future
+        promptly — the client timeout is 30 s, the failure must arrive in
+        well under that, not via the timeout path."""
+        keep = asyncio.Event()
+
+        async def readline():
+            await keep.wait()  # subprocess looks alive…
+            return b""          # …then exits: EOF
+
+        acp, _ = self._make_client(readline)
+        request = asyncio.create_task(acp._request("session/prompt", {"sessionId": "s1"}))
+        await self._wait_for_registration(acp)
+
+        keep.set()  # EOF
+
+        with pytest.raises(RuntimeError, match="connection lost"):
+            # Generous vs. the ms-scale event-driven failure, tiny vs. the
+            # 30 s client timeout: on the unfixed code this raises
+            # TimeoutError (the future is orphaned) instead.
+            await asyncio.wait_for(request, timeout=5)
+
+    @pytest.mark.asyncio
+    async def test_reader_crash_fails_pending_request_fast(self):
+        """A read loop killed by an exception (simulating asyncio's 64 KB
+        readline limit, PKR-59) fails pending futures the same way as EOF,
+        and the reader task must not die holding an unretrieved exception."""
+        crash = asyncio.Event()
+
+        async def readline():
+            await crash.wait()
+            raise ValueError("Separator is found, but chunk is longer than limit")
+
+        acp, _ = self._make_client(readline)
+        request = asyncio.create_task(acp._request("session/prompt", {"sessionId": "s1"}))
+        await self._wait_for_registration(acp)
+
+        crash.set()  # readline explodes
+
+        with pytest.raises(RuntimeError, match="connection lost"):
+            await asyncio.wait_for(request, timeout=5)
+
+        # The reader consumed its own exception — it exits cleanly, so a
+        # later close()/_terminate_process() cannot re-raise it.
+        reader_task = acp._reader_task
+        assert reader_task is not None and reader_task.done()
+        assert not reader_task.cancelled()
+        reader_task.result()  # must not raise
+
+    @pytest.mark.asyncio
+    async def test_request_timeout_terminates_and_fails_other_pending(self):
+        """When one request times out and terminates the client, other
+        in-flight requests on the same client fail fast instead of hanging
+        behind it (clients are shared across projects, so concurrent
+        _request calls are real)."""
+        keep = asyncio.Event()
+
+        async def readline():
+            await keep.wait()  # both requests block on a "live" subprocess
+            return b""
+
+        acp, mock_process = self._make_client(readline)
+
+        # Patch before the tasks exist: task_a (created first) reaches
+        # wait_for first, so its wait is the one we force into a timeout.
+        # The forced timeout waits until request B has also registered, so
+        # B is genuinely in flight when the termination sweep runs.
+        real_wait_for = asyncio.wait_for
+        forced = {"done": False}
+
+        async def patched_wait_for(awaitable, timeout=None):
+            if not forced["done"]:
+                forced["done"] = True
+                while len(acp._pending_responses) < 2:
+                    await asyncio.sleep(0.01)
+                raise asyncio.TimeoutError
+            return await real_wait_for(awaitable, timeout)
+
+        task_a = asyncio.create_task(acp._request("session/new", {}))
+        task_b = asyncio.create_task(acp._request("session/prompt", {"sessionId": "s1"}))
+        with patch("asyncio.wait_for", side_effect=patched_wait_for):
+            exc_a, exc_b = await asyncio.gather(task_a, task_b, return_exceptions=True)
+
+        # gather preserves task order; A's own timeout message names its method.
+        assert isinstance(exc_a, RuntimeError) and "session/new" in str(exc_a)
+        assert "timed out" in str(exc_a), f"expected timeout for session/new, got {exc_a!r}"
+        # B must fail because the connection was terminated — not via its
+        # own 30 s timeout (which would arrive as TimeoutError).
+        assert isinstance(exc_b, RuntimeError), f"expected RuntimeError for B, got {exc_b!r}"
+        assert "connection lost" in str(exc_b), f"got {exc_b!r}"
+        assert mock_process.terminate.called
+
+    @pytest.mark.asyncio
+    async def test_normal_flow_and_clean_shutdown_unaffected(self):
+        """Preservation: a normal response still resolves its future, and
+        closing a healthy client with a blocked reader cleans up without
+        spurious failures."""
+        keep_alive = asyncio.Event()
+        lines = iter([json.dumps(
+            {"jsonrpc": "2.0", "id": 1, "result": {"stopReason": "end_turn"}}
+        ).encode()])
+
+        async def readline():
+            try:
+                return next(lines)
+            except StopIteration:
+                await keep_alive.wait()  # subprocess stays alive
+                return b""
+
+        acp, mock_process = self._make_client(readline)
+        response = await asyncio.wait_for(acp._request("session/prompt", {"sessionId": "s1"}), timeout=5)
+        assert response == {"stopReason": "end_turn"}
+
+        await acp.close()  # cancels the blocked reader; must not raise
+        assert acp._reader_task is None
+        assert mock_process.terminate.called
+
+
 class TestReadLoopClassification:
     """_read_loop must classify every JSON-RPC message: known ids resolve
     their future, server→client requests get an error reply (so the agent
