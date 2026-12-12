@@ -6,6 +6,7 @@ calls (YouTrack API and subprocess) mocked out.
 """
 
 import asyncio
+import json
 from itertools import count
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -476,3 +477,113 @@ class TestMultipleMentions:
             assert "planner" in states
         finally:
             await db.close()
+
+
+# ---------------------------------------------------------------------------
+# Regression test: mixed-case agent logins (PKR-61)
+# ---------------------------------------------------------------------------
+
+class TestMixedCaseAgentLogin:
+    """An agent configured with uppercase characters in its login must
+    still dispatch.
+
+    The ACP client registry is keyed by *lowercase* login (main.py's
+    lifespan builds ``agent_clients[login.lower()]``), but the webhook used
+    to enqueue the original-case login that ``resolve_agent`` returns.  The
+    client lookup then missed (``agent_clients.get("Planner")`` → None),
+    ``run_agent`` raised RuntimeError, and the queue item was marked
+    'failed'.  The fix normalizes the routing key to lowercase at the
+    enqueue boundary and defensively in ``get_or_create_acp_session``; the
+    prompt keeps the original-case login for display.
+    """
+
+    @pytest.mark.asyncio
+    async def test_mixed_case_login_dispatches_to_acp(self, integration_app, tmp_project):
+        """A comment mentioning a mixed-case-configured agent must complete."""
+        client, mocks = integration_app
+
+        # Reconfigure the project with a mixed-case agent login (the norm
+        # for YouTrack logins).  Both files are rewritten because
+        # .poker.user.json is merged over .poker.json and its agent entry
+        # would otherwise win the login casing.  The client registry stays
+        # lowercase, exactly as production builds it.
+        (tmp_project / ".poker.json").write_text(json.dumps({
+            "agents": [{"login": "Planner", "skills": ["youtrack", "planner"]}],
+        }))
+        (tmp_project / ".poker.user.json").write_text(json.dumps({
+            "agents": [{"login": "Planner", "token": "perm-planner-token"}],
+            "youtrack": {"auth": {"header": "X-YouTrack-Token", "token": "test-webhook-secret"}},
+        }))
+        from poker import config as config_mod
+        config_mod.load_project_poker_config.cache_clear()
+
+        # --- Step 1: Webhook comment mentions the agent in mixed case ---
+        resp = await asyncio.to_thread(client.post, "/webhook/youtrack", json=_payload(
+            comment_text="@Planner please fix the login bug",
+            issue_id="PRI-800",
+            summary="Mixed-case dispatch",
+        ), headers={WEBHOOK_SECRET_HEADER: "test-webhook-secret"})
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["status"] == "queued"
+
+        # --- Step 2: Drain — the item must complete, not fail ---
+        await _drain("PRI", mocks["session_manager"])
+
+        db = await aiosqlite.connect(str(mocks["db_path"]))
+        try:
+            row = await db.execute(
+                "SELECT agent_login, status FROM queue WHERE ticket_id = ?",
+                ("PRI-800",),
+            )
+            queue_row = await row.fetchone()
+            assert queue_row is not None, "Queue item was not created in DB"
+            assert queue_row[1] == "completed", (
+                f"Queue item should be 'completed', got '{queue_row[1]}' — "
+                "a mixed-case login missed the lowercase client registry"
+            )
+            # The routing key is normalized to lowercase at enqueue time
+            assert queue_row[0] == "planner"
+
+            # Session persisted under the normalized key
+            sess_row = await db.execute(
+                "SELECT agent_login, acp_session_id FROM sessions WHERE ticket_id = ?",
+                ("PRI-800",),
+            )
+            sess_row = await sess_row.fetchone()
+            assert sess_row is not None, "Session was not persisted to DB"
+            assert sess_row[0] == "planner"
+            assert sess_row[1]  # non-empty acp_session_id
+        finally:
+            await db.close()
+
+        # --- Step 3: Prompt reached the ACP client; original case kept
+        #             for display in the prompt ---
+        mocks["acp"].send_prompt.assert_called_once()
+        prompt_arg = mocks["acp"].send_prompt.call_args[0][0]
+        assert "Agent (you): Planner" in prompt_arg
+        assert "@Planner please fix the login bug" in prompt_arg
+
+
+class TestSessionManagerLoginNormalization:
+    """Defensive normalization in ``get_or_create_acp_session`` (PKR-61).
+
+    Queue rows written before the enqueue-boundary fix — or any other caller
+    passing the original-case login — must still find the client: the
+    registry lookup lowercases defensively, and sessions stay keyed by the
+    normalized login.
+    """
+
+    @pytest.mark.asyncio
+    async def test_mixed_case_login_finds_lowercase_client(self, db_path):
+        sm = SessionManager(db_path)
+        mock_acp = _make_mock_acp()
+        sm.agent_clients["planner"] = mock_acp  # registry keyed lowercase, as in production
+
+        client = await sm.get_or_create_acp_session("PRI", "PRI-900", "Planner")
+        assert client is mock_acp
+
+        # The session is persisted under the normalized login
+        from poker.persistence import get_existing_session
+        acp_id = await get_existing_session("PRI", "PRI-900", "planner")
+        assert acp_id

@@ -210,7 +210,10 @@ async def handle_youtrack_webhook(request: Request):
                 skills=skills,
                 agent_login=agent_login,
             )
-            queue_id = await enqueue_event(project_id, issue_id, agent_login, prompt, "pending")
+            # Normalize the routing key to lowercase — the ACP client
+            # registry is keyed by lowercase login (main.py lifespan).  The
+            # original-case login is kept in the prompt for display.
+            queue_id = await enqueue_event(project_id, issue_id, agent_login.lower(), prompt, "pending")
             if queue_id < 0:
                 # enqueue_event swallows DB errors and returns -1 — surface
                 # the failure instead of logging "Enqueued event -1" and

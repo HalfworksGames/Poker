@@ -98,6 +98,11 @@ class SessionManager:
 
         Returns the ACPClient that owns the session.
         """
+        # The client registry is keyed by lowercase login; normalize
+        # defensively so original-case callers (e.g. queue rows written
+        # before the enqueue-boundary normalization) still resolve, and
+        # sessions stay keyed consistently.
+        agent_login = agent_login.lower()
         client = self.agent_clients.get(agent_login)
         if client is None:
             raise RuntimeError(
