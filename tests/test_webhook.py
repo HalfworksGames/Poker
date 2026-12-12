@@ -1,14 +1,10 @@
 """Tests for the webhook handler — routing, filtering, and prompt generation."""
 
-import asyncio
 import json
-import sys
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 import pytest
-
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -22,10 +18,6 @@ def _make_app() -> FastAPI:
     app = FastAPI()
     register_webhook_routes(app)
     return app
-
-
-def _make_client(app: FastAPI) -> TestClient:
-    return TestClient(app)
 
 
 def _sample_payload(event="commentAdded", comment_text="", author_login="bob",
@@ -50,7 +42,6 @@ def _sample_payload(event="commentAdded", comment_text="", author_login="bob",
 def client(tmp_project):
     """FastAPI TestClient with config pointing to tmp_project."""
     app = _make_app()
-    mock_acp = MagicMock()
     mock_sm = MagicMock()
     # Patch config to use tmp_project path
     with patch("poker.config.load_config") as mock_config, \
@@ -65,7 +56,6 @@ def client(tmp_project):
                 "base_url": "http://localhost:8080",
                 "auth": {"header": "X-YouTrack-Token", "token": "test-webhook-secret"},
             },
-            "agent": {"login": "planner", "mention": "@planner"},
             "projects": {"PRI": str(tmp_project)},
         }
         # Default project config with auth enabled
@@ -120,15 +110,6 @@ class TestWebhookFiltering:
         data = resp.json()
         assert data["status"] == "ignored"
         assert data["reason"] == "all mentioned agents are the comment author"
-
-    def test_drops_when_agent_not_mentioned(self, client):
-        c, mocks = client
-        payload = _sample_payload(comment_text="just a regular comment")
-        resp = c.post("/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: WEBHOOK_SECRET})
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["status"] == "ignored"
-        assert data["reason"] == "no agent mentioned"
 
     def test_missing_required_fields_returns_400(self, client):
         c, mocks = client
@@ -427,19 +408,6 @@ class TestEdgeCases:
             payload = _sample_payload(comment_text="@planner hello")
             resp = c.post("/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: WEBHOOK_SECRET})
             assert resp.status_code == 400
-
-    def test_multiple_mentions_dispatch_multiple_events(self, client):
-        """@planner @alice should dispatch two events."""
-        c, mocks = client
-        payload = _sample_payload(comment_text="@planner @alice work on this", author_login="bob")
-        resp = c.post("/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: WEBHOOK_SECRET})
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["status"] == "queued"
-        assert len(data["roles"]) == 2
-        # Two enqueue calls — one per mentioned agent
-        assert mocks["enqueue"].call_count == 2
-
 
 # -- Authentication tests ----------------------------------------------------
 

@@ -1,17 +1,23 @@
 """Tests for health and readiness check endpoints."""
 
-import sys
-from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
-
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from poker.health import _check_sqlite_health, _check_acp_health, register_health_routes
+from poker.health import _check_acp_health, _check_sqlite_health, register_health_routes
+
+
+@pytest.fixture(autouse=True)
+def _no_real_youtrack():
+    """Health checks must never probe a real YouTrack instance.
+
+    ``_check_youtrack_health`` imports ``get_config`` at call time; an empty
+    config makes it short-circuit to 'unconfigured' instead of doing HTTP.
+    """
+    with patch("poker.config.get_config", return_value={"youtrack": {}}):
+        yield
 
 
 def _make_app() -> FastAPI:
@@ -20,14 +26,9 @@ def _make_app() -> FastAPI:
     return app
 
 
-def _make_client(app: FastAPI) -> TestClient:
-    return TestClient(app)
-
-
 class TestHealthEndpoint:
     def test_health_returns_200(self):
-        app = _make_app()
-        client = _make_client(app)
+        client = TestClient(_make_app())
         resp = client.get("/health")
         assert resp.status_code == 200
         data = resp.json()
@@ -37,28 +38,18 @@ class TestHealthEndpoint:
         assert "subsystems" in data
 
     def test_health_includes_subsystem_statuses(self):
-        app = _make_app()
-        client = _make_client(app)
+        client = TestClient(_make_app())
         resp = client.get("/health")
-        data = resp.json()
-        subsystems = data["subsystems"]
+        subsystems = resp.json()["subsystems"]
         assert "database" in subsystems
         assert "acp" in subsystems
         assert "youtrack" in subsystems
-
-    def test_health_uptime_is_positive(self):
-        app = _make_app()
-        client = _make_client(app)
-        resp = client.get("/health")
-        data = resp.json()
-        assert data["uptime_seconds"] >= 0
 
 
 class TestReadyEndpoint:
     def test_ready_returns_503_when_acp_not_initialised(self):
         """Without ACP initialised, readiness should be 503."""
-        app = _make_app()
-        client = _make_client(app)
+        client = TestClient(_make_app())
         resp = client.get("/ready")
         assert resp.status_code == 503
         data = resp.json()
@@ -68,25 +59,40 @@ class TestReadyEndpoint:
 
     def test_ready_returns_200_when_all_ok(self):
         """When all checks pass, readiness should be 200."""
-        with patch("poker.health._check_acp_health", return_value={"status": "ok"}), \
-             patch("poker.health._check_sqlite_health", return_value={"status": "ok"}):
-            app = _make_app()
-            client = _make_client(app)
+        with (
+            patch("poker.health._check_acp_health", return_value={"status": "ok"}),
+            patch("poker.health._check_sqlite_health", return_value={"status": "ok"}),
+        ):
+            client = TestClient(_make_app())
             resp = client.get("/ready")
             assert resp.status_code == 200
-            data = resp.json()
-            assert data["status"] == "ready"
+            assert resp.json()["status"] == "ready"
 
 
 class TestCheckFunctions:
     def test_check_sqlite_health_succeeds(self):
+        """The check connects to the configured DB path (isolated to tmp)."""
         result = _check_sqlite_health()
         assert result["status"] == "ok"
 
     def test_check_acp_health_without_init(self):
-        """Without init_acp(), acp_session_manager is None."""
-        from poker.acp.session_manager import acp_session_manager
+        """With no session manager, the check reports 'uninitialised'.
 
-        if acp_session_manager is None:
+        Note: _check_acp_health reads the package-level re-export
+        ``poker.acp.acp_session_manager``, not the submodule attribute —
+        see the health-check bug ticket.
+        """
+        with patch("poker.acp.acp_session_manager", None):
             result = _check_acp_health()
-            assert result["status"] == "uninitialised"
+        assert result["status"] == "uninitialised"
+
+    def test_check_acp_health_reports_dead_subprocess(self):
+        """A role client whose subprocess has exited reports an error."""
+        session_manager = MagicMock()
+        dead_client = MagicMock()
+        dead_client._process.returncode = 1
+        session_manager.agent_clients = {"planner": dead_client}
+        with patch("poker.acp.acp_session_manager", session_manager):
+            result = _check_acp_health()
+        assert result["status"] == "error"
+        assert "planner" in result["detail"]

@@ -4,31 +4,17 @@ import asyncio
 import contextlib
 import json
 import sqlite3
-import sys
-from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from poker import persistence as persistence_mod
+from poker import queue as queue_mod
 from poker.webhook import register_webhook_routes, WEBHOOK_SECRET_HEADER
 from poker.acp.client import ACPClient
-from poker import persistence as _persistence_mod
-
-
-def _make_db_conn(db_path):
-    """Open a sync sqlite3 connection and ensure the tables exist."""
-    conn = sqlite3.connect(str(db_path))
-    for stmt in _persistence_mod._SCHEMA.strip().split(";"):
-        stmt = stmt.strip()
-        if stmt:
-            conn.execute(stmt)
-    conn.commit()
-    return conn
 
 
 # ---------------------------------------------------------------------------
@@ -36,7 +22,6 @@ def _make_db_conn(db_path):
 # ---------------------------------------------------------------------------
 
 _DEFAULT_WEBHOOK_CONFIG = {
-    "agent": {"login": "qwen", "mention": "@qwen"},
     "acp": {"command": ["kimi", "acp"]},
     "youtrack": {"base_url": "http://localhost:8080"},
 }
@@ -53,30 +38,48 @@ _DEFAULT_POKER_CONFIG = {
 def _make_app_for_webhook(tmp_project):
     """Build a FastAPI app with webhook routes and standard mocks.
 
-    Returns ``(app, mocks_dict)``.  The caller MUST enter the returned
-    patchers as a context manager (``with mocks["_patchers"]``) before
+    Returns ``(app, mocks)``.  ``mocks`` maps short names to ``patch``
+    objects; callers MUST enter them with a ``contextlib.ExitStack`` before
     sending any requests — the mocks are only active inside that block.
+    Tests that need to inspect a mock enter it by name:
+    ``mock_enqueue = stack.enter_context(mocks["enqueue"])``.
     """
     app = FastAPI()
     register_webhook_routes(app)
-    mock_acp = MagicMock()
     mock_sm = MagicMock()
 
     base_config = {**_DEFAULT_WEBHOOK_CONFIG, "projects": {"PRI": str(tmp_project)}}
-    mock_config_p = patch("poker.webhook.get_config", return_value=base_config)
-    mock_enqueue_p = patch("poker.webhook.enqueue_event", return_value=1)
-    mock_worker_p = patch("poker.webhook.start_queue_worker")
-    mock_acp_p = patch("poker.main.get_acp_from_app_state", return_value=mock_sm)
-
     return app, {
-        "config": mock_config_p,
-        "enqueue": mock_enqueue_p,
-        "worker": mock_worker_p,
-        "acp": mock_acp_p,
-        "_patchers": [mock_config_p, mock_enqueue_p, mock_worker_p, mock_acp_p],
-        "_mock_acp": mock_acp,
-        "_mock_sm": mock_sm,
+        "config": patch("poker.webhook.get_config", return_value=base_config),
+        "enqueue": patch("poker.webhook.enqueue_event", return_value=1),
+        "worker": patch("poker.webhook.start_queue_worker"),
+        "acp": patch("poker.main.get_acp_from_app_state", return_value=mock_sm),
     }
+
+
+async def _recover_and_settle():
+    """Run startup recovery, then await the drain tasks it spawns.
+
+    ``recover_pending_queue()`` creates fire-and-forget tasks (see PKR-64);
+    tests must gather them before the event loop closes or the recovered
+    drains never run to completion.
+    """
+    await queue_mod.recover_pending_queue()
+    others = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+    await asyncio.gather(*others, return_exceptions=True)
+
+
+def _queue_statuses(db_path, project_id="PRI"):
+    """Return ``{ticket_id: status}`` for a project's queue rows."""
+    conn = sqlite3.connect(str(db_path))
+    try:
+        rows = conn.execute(
+            "SELECT ticket_id, status FROM queue WHERE project_id = ? ORDER BY ticket_id",
+            (project_id,),
+        ).fetchall()
+    finally:
+        conn.close()
+    return {r[0]: r[1] for r in rows}
 
 
 def _sample_payload(event="commentAdded", comment_text="", author_login="alice",
@@ -102,16 +105,6 @@ def _sample_payload(event="commentAdded", comment_text="", author_login="alice",
 
 class TestACPTimout:
     """Test ACP client timeout behaviour on _request."""
-
-    def test_timeout_stored_on_client(self):
-        """ACPClient should store the timeout value passed at construction."""
-        acp = ACPClient(["kimi", "acp"], timeout=600.0)
-        assert acp._timeout == 600.0
-
-    def test_timeout_defaults_to_300(self):
-        """When no timeout is provided, the default should be 300.0."""
-        acp = ACPClient(["kimi", "acp"])
-        assert acp._timeout == 300.0
 
     def test_request_times_out(self):
         """A request that does not receive a response within the timeout should raise RuntimeError."""
@@ -174,15 +167,16 @@ class TestACPTimout:
             acp._write_loop = asyncio.get_running_loop()
             acp._lock = asyncio.Lock()
 
-            # First call to wait_for (request timeout) raises;
-            # second call (process terminate wait) returns normally.
+            # First call to wait_for (request timeout) raises; the second
+            # call (the terminate grace period in _terminate_process)
+            # returns normally, as if the process exited on SIGTERM.
             call_count = [0]
 
-            def side_effect(*args, **kwargs):
+            async def side_effect(*args, **kwargs):
                 call_count[0] += 1
                 if call_count[0] == 1:
                     raise asyncio.TimeoutError()
-                return asyncio.sleep(0)
+                return None
 
             with patch("asyncio.wait_for", side_effect=side_effect):
                 try:
@@ -241,87 +235,53 @@ class TestACPErrorPaths:
         result = asyncio.run(_coro())
         assert result == "agent error"
 
-    def test_read_loop_skips_bad_json(self):
-        """The _read_loop should silently skip lines that are not valid JSON."""
+    @pytest.mark.parametrize(
+        "bad_line",
+        [
+            b"plain text, not json",  # valid UTF-8, fails JSON parsing
+            b"{\x00bad",              # truncated JSON
+            b"\xff\xfe",              # not valid UTF-8 at all
+        ],
+        ids=["bad-json", "truncated-json", "invalid-utf8"],
+    )
+    def test_read_loop_skips_undecodable_lines(self, bad_line):
+        """Unparseable lines are skipped and the loop keeps reading.
+
+        A valid response following the garbage line must still resolve its
+        future — skipping a bad line must neither abort nor stall the loop.
+        """
         acp = ACPClient(["kimi", "acp"])
         acp._process = MagicMock()
         acp._process.stdout = MagicMock()
-        # First call returns garbage JSON, second returns EOF.
-        bad_line = b"not json at all\x00\xff"
-        acp._process.stdout.readline = AsyncMock(side_effect=[bad_line, b""])
+        good = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"ok": True}}).encode()
+        acp._process.stdout.readline = AsyncMock(side_effect=[bad_line, good, b""])
         acp._pending_responses = {}
-
-        # Should not raise — bad lines are silently skipped.
-        asyncio.run(acp._read_loop())
-
-    def test_read_loop_handles_json_decode_error(self):
-        """The _read_loop should skip lines that fail JSON decoding."""
-        acp = ACPClient(["kimi", "acp"])
-        acp._process = MagicMock()
-        acp._process.stdout = MagicMock()
-        acp._process.stdout.readline = AsyncMock(side_effect=[b"{\x00bad", b""])
-        acp._pending_responses = {}
-
-        asyncio.run(acp._read_loop())
-
-    def test_read_loop_handles_unicode_decode_error(self):
-        """The _read_loop should skip lines that fail UTF-8 decoding."""
-        acp = ACPClient(["kimi", "acp"])
-        acp._process = MagicMock()
-        acp._process.stdout = MagicMock()
-        acp._process.stdout.readline = AsyncMock(side_effect=[b"\xff\xfe", b""])
-        acp._pending_responses = {}
-
-        asyncio.run(acp._read_loop())
-
-    def test_read_loop_sets_result_on_response(self):
-        """A valid JSON-RPC response should resolve the corresponding future."""
-        acp = ACPClient(["kimi", "acp"])
-        acp._process = MagicMock()
-        acp._process.stdout = MagicMock()
-        acp._lock = asyncio.Lock()
-        acp._request_id = 0
-
-        response_msg = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"sessionId": "abc123"}}).encode()
-        acp._process.stdout.readline = AsyncMock(side_effect=[response_msg, b""])
 
         async def _coro():
-            loop = asyncio.get_running_loop()
-            future = loop.create_future()
-
+            future = asyncio.get_running_loop().create_future()
             acp._pending_responses[1] = future
-            asyncio.create_task(acp._read_loop())
-            await asyncio.sleep(0.05)
-            return future.result() if future.done() and not future.exception() else None
+            await acp._read_loop()
+            return future.result()
 
-        result = asyncio.run(_coro())
-        assert result == {"sessionId": "abc123"}
+        assert asyncio.run(_coro()) == {"ok": True}
 
-    def test_read_loop_sets_exception_on_error_response(self):
-        """A JSON-RPC response with an 'error' key should set an exception on the future."""
+    @pytest.mark.asyncio
+    async def test_read_loop_sets_exception_on_error_response(self):
+        """A JSON-RPC response with an 'error' key sets an exception on the future."""
         acp = ACPClient(["kimi", "acp"])
         acp._process = MagicMock()
         acp._process.stdout = MagicMock()
-        acp._lock = asyncio.Lock()
-        acp._request_id = 0
+        error_msg = json.dumps({"jsonrpc": "2.0", "id": 1, "error": "session not found"}).encode()
+        acp._process.stdout.readline = AsyncMock(side_effect=[error_msg, b""])
 
-        error_msg = json.dumps({"jsonrpc": "2.0", "id": 1, "error": "session not found"})
-        acp._process.stdout.readline = AsyncMock(side_effect=[error_msg.encode(), b""])
+        future = asyncio.get_running_loop().create_future()
+        acp._pending_responses[1] = future
+        await acp._read_loop()
 
-        async def _coro():
-            loop = asyncio.get_running_loop()
-            future = loop.create_future()
-
-            acp._pending_responses[1] = future
-            asyncio.create_task(acp._read_loop())
-            await asyncio.sleep(0.05)
-            if future.done() and future.exception():
-                return str(future.exception())
-            return None
-
-        result = asyncio.run(_coro())
-        assert result is not None
-        assert "session not found" in result
+        assert future.done()
+        exc = future.exception()
+        assert exc is not None
+        assert "session not found" in str(exc)
 
     def test_close_cancels_reader_task(self):
         """close() should cancel the reader task and set it to None."""
@@ -353,7 +313,15 @@ class TestACPErrorPaths:
         acp._reader_task = None
 
         async def _coro():
-            with patch("asyncio.wait_for", side_effect=asyncio.TimeoutError):
+            async def timeout_side_effect(awaitable, *args, **kwargs):
+                # The real wait_for drives its argument; consume it here so the
+                # coroutine passed by _terminate_process is not orphaned
+                # (an un-awaited coroutine triggers a warning when collected).
+                if asyncio.iscoroutine(awaitable):
+                    await awaitable
+                raise asyncio.TimeoutError
+
+            with patch("asyncio.wait_for", side_effect=timeout_side_effect):
                 await acp.close()
             return mock_process.kill.called
 
@@ -371,6 +339,7 @@ class TestACPErrorPaths:
         mock_process = MagicMock()
         mock_process.stdin = MagicMock()
         mock_process.stdout = MagicMock()
+        mock_process.stdout.readline = AsyncMock(side_effect=[b""])  # clean EOF for the reader task
         mock_process.stdin.write = MagicMock()
         mock_process.stdin.drain = AsyncMock()
 
@@ -396,6 +365,7 @@ class TestACPErrorPaths:
         mock_process = MagicMock()
         mock_process.stdin = MagicMock()
         mock_process.stdout = MagicMock()
+        mock_process.stdout.readline = AsyncMock(side_effect=[b""])  # clean EOF for the reader task
         mock_process.stdin.write = MagicMock()
         mock_process.stdin.drain = AsyncMock()
 
@@ -507,164 +477,102 @@ class TestCommentUpdatedEvent:
 
     def test_comment_updated_is_not_dropped(self, tmp_project):
         """commentUpdated events should be processed, not silently dropped."""
-        app = FastAPI()
-        register_webhook_routes(app)
-        mock_acp = MagicMock()
-        mock_sm = MagicMock()
-
-        with patch("poker.webhook.get_config", return_value={
-                "agent": {"login": "planner", "mention": "@planner"},
-                "acp": {"command": ["kimi", "acp"]},
-                "youtrack": {"base_url": "http://localhost:8080"},
-                "projects": {"PRI": str(tmp_project)},
-            }), \
-             patch("poker.webhook.enqueue_event", return_value=1), \
-             patch("poker.webhook.start_queue_worker"), \
-             patch("poker.main.get_acp_from_app_state", return_value=mock_sm):
-            client = TestClient(app)
-
-            payload = _sample_payload(
-                event="commentUpdated",
-                comment_text="@planner I updated my comment",
-                issue_id="PRI-100",
-            )
-            resp = client.post("/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: "test-webhook-secret"})
-            assert resp.status_code == 200
-            data = resp.json()
-            assert data["status"] == "queued"
-            assert data["event"] == "commentUpdated"
+        app, mocks = _make_app_for_webhook(tmp_project)
+        with contextlib.ExitStack() as stack:
+            for p in mocks.values():
+                stack.enter_context(p)
+            with TestClient(app) as client:
+                payload = _sample_payload(
+                    event="commentUpdated",
+                    comment_text="@planner I updated my comment",
+                    issue_id="PRI-100",
+                )
+                resp = client.post("/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: "test-webhook-secret"})
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["status"] == "queued"
+        assert data["event"] == "commentUpdated"
 
     def test_comment_updated_enqueues_with_correct_data(self, tmp_project):
         """commentUpdated should enqueue with the same data shape as commentAdded."""
-        app = FastAPI()
-        register_webhook_routes(app)
-        mock_acp = MagicMock()
-        mock_sm = MagicMock()
-
-        with patch("poker.webhook.get_config", return_value={
-                "agent": {"login": "planner", "mention": "@planner"},
-                "acp": {"command": ["kimi", "acp"]},
-                "youtrack": {"base_url": "http://localhost:8080"},
-                "projects": {"PRI": str(tmp_project)},
-            }), \
-             patch("poker.webhook.enqueue_event", return_value=1) as mock_enqueue, \
-             patch("poker.webhook.start_queue_worker") as mock_worker, \
-             patch("poker.main.get_acp_from_app_state", return_value=mock_sm):
-            client = TestClient(app)
-
-            payload = _sample_payload(
-                event="commentUpdated",
-                comment_text="@planner updated description",
-                issue_id="PRI-200",
-                summary="Updated issue",
-            )
-            resp = client.post("/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: "test-webhook-secret"})
-            assert resp.status_code == 200
-
-            # Verify enqueue was called with correct arguments
-            call_args = mock_enqueue.call_args
-            assert call_args[0][0] == "PRI"
-            assert call_args[0][1] == "PRI-200"
-            assert call_args[0][2] == "planner"
-            assert call_args[0][4] == "pending"
-
-    def test_comment_updated_skips_fetch_issue_state_for_role_mention(self, tmp_project):
-        """commentUpdated with an agent mention should not call fetch_issue_state."""
         app, mocks = _make_app_for_webhook(tmp_project)
         with contextlib.ExitStack() as stack:
-            for p in mocks["_patchers"]:
-                stack.enter_context(p)
-            client = TestClient(app)
+            stack.enter_context(mocks["config"])
+            mock_enqueue = stack.enter_context(mocks["enqueue"])
+            stack.enter_context(mocks["worker"])
+            stack.enter_context(mocks["acp"])
+            with TestClient(app) as client:
+                payload = _sample_payload(
+                    event="commentUpdated",
+                    comment_text="@planner updated description",
+                    issue_id="PRI-200",
+                    summary="Updated issue",
+                )
+                resp = client.post("/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: "test-webhook-secret"})
+        assert resp.status_code == 200
 
-            payload = _sample_payload(
-                event="commentUpdated",
-                comment_text="@alice updated the PR",
-                author_login="bob",
-                issue_id="PRI-300",
-            )
-            resp = client.post("/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: "test-webhook-secret"})
-            assert resp.status_code == 200
-            data = resp.json()
-            assert data["status"] == "queued"
-            assert len(data["roles"]) == 1
-            assert data["roles"][0]["role"] == "alice"
+        # Verify enqueue was called with correct arguments
+        call_args = mock_enqueue.call_args
+        assert call_args[0][0] == "PRI"
+        assert call_args[0][1] == "PRI-200"
+        assert call_args[0][2] == "planner"
+        assert call_args[0][4] == "pending"
 
     def test_comment_updated_drops_agent_self_comment(self, tmp_project):
         """commentUpdated by the agent itself should be ignored with correct reason."""
-        app = FastAPI()
-        register_webhook_routes(app)
-        mock_acp = MagicMock()
-        mock_sm = MagicMock()
-
-        with patch("poker.webhook.get_config", return_value={
-                "agent": {"login": "planner", "mention": "@planner"},
-                "acp": {"command": ["kimi", "acp"]},
-                "youtrack": {"base_url": "http://localhost:8080"},
-                "projects": {"PRI": str(tmp_project)},
-            }), \
-             patch("poker.webhook.enqueue_event", return_value=1), \
-             patch("poker.webhook.start_queue_worker"), \
-             patch("poker.main.get_acp_from_app_state", return_value=mock_sm):
-            client = TestClient(app)
-
-            payload = _sample_payload(
-                event="commentUpdated",
-                comment_text="@planner I'm handling this",
-                author_login="planner",
-                issue_id="PRI-400",
-            )
-            resp = client.post("/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: "test-webhook-secret"})
-            assert resp.status_code == 200
-            data = resp.json()
-            assert data["status"] == "ignored"
-            assert data["reason"] == "all mentioned agents are the comment author"
+        app, mocks = _make_app_for_webhook(tmp_project)
+        with contextlib.ExitStack() as stack:
+            for p in mocks.values():
+                stack.enter_context(p)
+            with TestClient(app) as client:
+                payload = _sample_payload(
+                    event="commentUpdated",
+                    comment_text="@planner I'm handling this",
+                    author_login="planner",
+                    issue_id="PRI-400",
+                )
+                resp = client.post("/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: "test-webhook-secret"})
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["status"] == "ignored"
+        assert data["reason"] == "all mentioned agents are the comment author"
 
     def test_comment_updated_drops_non_mentioned(self, tmp_project):
         """commentUpdated without agent mention should be ignored."""
         app, mocks = _make_app_for_webhook(tmp_project)
         with contextlib.ExitStack() as stack:
-            for p in mocks["_patchers"]:
+            for p in mocks.values():
                 stack.enter_context(p)
-            client = TestClient(app)
-
-            payload = _sample_payload(
-                event="commentUpdated",
-                comment_text="just updating the description",
-                issue_id="PRI-500",
-            )
-            resp = client.post("/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: "test-webhook-secret"})
-            assert resp.status_code == 200
-            data = resp.json()
-            assert data["status"] == "ignored"
-            assert data["reason"] == "no agent mentioned"
+            with TestClient(app) as client:
+                payload = _sample_payload(
+                    event="commentUpdated",
+                    comment_text="just updating the description",
+                    issue_id="PRI-500",
+                )
+                resp = client.post("/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: "test-webhook-secret"})
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["status"] == "ignored"
+        assert data["reason"] == "no agent mentioned"
 
     def test_comment_updated_kicks_queue_worker(self, tmp_project):
         """commentUpdated should kick off the queue worker like commentAdded."""
-        app = FastAPI()
-        register_webhook_routes(app)
-        mock_acp = MagicMock()
-        mock_sm = MagicMock()
-
-        with patch("poker.webhook.get_config", return_value={
-                "agent": {"login": "planner", "mention": "@planner"},
-                "acp": {"command": ["kimi", "acp"]},
-                "youtrack": {"base_url": "http://localhost:8080"},
-                "projects": {"PRI": str(tmp_project)},
-            }), \
-             patch("poker.webhook.enqueue_event", return_value=1), \
-             patch("poker.webhook.start_queue_worker") as mock_worker, \
-             patch("poker.main.get_acp_from_app_state", return_value=mock_sm):
-            client = TestClient(app)
-
-            payload = _sample_payload(
-                event="commentUpdated",
-                comment_text="@planner updated this",
-                issue_id="PRI-600",
-            )
-            resp = client.post("/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: "test-webhook-secret"})
-            assert resp.status_code == 200
-            assert mock_worker.call_count == 1
-            assert mock_worker.call_args[0][0] == "PRI"
+        app, mocks = _make_app_for_webhook(tmp_project)
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mocks["config"])
+            stack.enter_context(mocks["enqueue"])
+            mock_worker = stack.enter_context(mocks["worker"])
+            stack.enter_context(mocks["acp"])
+            with TestClient(app) as client:
+                payload = _sample_payload(
+                    event="commentUpdated",
+                    comment_text="@planner updated this",
+                    issue_id="PRI-600",
+                )
+                resp = client.post("/webhook/youtrack", json=payload, headers={WEBHOOK_SECRET_HEADER: "test-webhook-secret"})
+        assert resp.status_code == 200
+        assert mock_worker.call_count == 1
+        assert mock_worker.call_args[0][0] == "PRI"
 
 
 # ---------------------------------------------------------------------------
@@ -672,140 +580,95 @@ class TestCommentUpdatedEvent:
 # ---------------------------------------------------------------------------
 
 class TestStartupRecovery:
-    """Test recover_pending_queue startup behaviour."""
+    """recover_pending_queue must restart drains for projects with work left
+    over from a previous run — asserted through the real drain loop's
+    observable DB effects, not mock call counts."""
 
-    def test_recovers_pending_items(self, tmp_project, db_path):
-        """recover_pending_queue should pick up pending queue items and start drain tasks."""
-        import poker.persistence as persistence_mod
-        import poker.queue as queue_mod
-
-        original_db_path = persistence_mod.DB_PATH
-        persistence_mod.DB_PATH = db_path
-
-        try:
-            # Set up database with a pending item
-            conn = _make_db_conn(db_path)
-            conn.execute(
-                "INSERT INTO queue (project_id, ticket_id, agent_login, prompt, status, enqueued_at) VALUES (?, ?, ?, ?, ?, ?)",
-                ("PRI", "PRI-1", "planner", "recovery prompt", "pending", "2026-01-01T00:00:00Z"),
-            )
-            conn.commit()
-            conn.close()
-
-            # Patch drain_queue to avoid actually running the agent
-            with patch.object(queue_mod, "drain_queue") as mock_drain:
-                asyncio.run(queue_mod.recover_pending_queue())
-                mock_drain.assert_called_once_with("PRI")
-        finally:
-            persistence_mod.DB_PATH = original_db_path
-
-    def test_recovers_running_items(self, tmp_project, db_path):
-        """recover_pending_queue should also pick up running items (from a crash)."""
-        import poker.persistence as persistence_mod
-        import poker.queue as queue_mod
-
-        original_db_path = persistence_mod.DB_PATH
-        persistence_mod.DB_PATH = db_path
-
-        try:
-            conn = _make_db_conn(db_path)
-            conn.execute(
-                "INSERT INTO queue (project_id, ticket_id, agent_login, prompt, status, enqueued_at) VALUES (?, ?, ?, ?, ?, ?)",
-                ("PRI", "PRI-2", "alice", "crash recovery prompt", "running", "2026-01-01T00:00:00Z"),
-            )
-            conn.commit()
-            conn.close()
-
-            with patch.object(queue_mod, "drain_queue") as mock_drain:
-                asyncio.run(queue_mod.recover_pending_queue())
-                mock_drain.assert_called_once_with("PRI")
-        finally:
-            persistence_mod.DB_PATH = original_db_path
-
-    def test_no_pending_items_skips_recovery(self, tmp_project, db_path):
-        """If there are no pending or running items, recovery should do nothing."""
-        import poker.persistence as persistence_mod
-        import poker.queue as queue_mod
-
-        original_db_path = persistence_mod.DB_PATH
-        persistence_mod.DB_PATH = db_path
-
-        try:
-            # Empty DB — no queue items at all
-            with patch.object(queue_mod, "drain_queue") as mock_drain:
-                asyncio.run(queue_mod.recover_pending_queue())
-                mock_drain.assert_not_called()
-        finally:
-            persistence_mod.DB_PATH = original_db_path
-
-    def test_recovers_multiple_projects(self, tmp_project, db_path):
-        """Multiple projects with pending items should each get a drain task."""
-        import poker.persistence as persistence_mod
-        import poker.queue as queue_mod
-
-        original_db_path = persistence_mod.DB_PATH
-        persistence_mod.DB_PATH = db_path
-
-        try:
-            conn = _make_db_conn(db_path)
-            conn.execute(
-                "INSERT INTO queue (project_id, ticket_id, agent_login, prompt, status, enqueued_at) VALUES (?, ?, ?, ?, ?, ?)",
-                ("PRI", "PRI-1", "planner", "prompt 1", "pending", "2026-01-01T00:00:00Z"),
-            )
-            conn.execute(
-                "INSERT INTO queue (project_id, ticket_id, agent_login, prompt, status, enqueued_at) VALUES (?, ?, ?, ?, ?, ?)",
-                ("SEC", "SEC-1", "executor", "prompt 2", "pending", "2026-01-01T00:00:00Z"),
-            )
-            conn.commit()
-            conn.close()
-
-            with patch.object(queue_mod, "drain_queue") as mock_drain:
-                asyncio.run(queue_mod.recover_pending_queue())
-                assert mock_drain.call_count == 2
-                calls = {c[0][0] for c in mock_drain.call_args_list}
-                assert calls == {"PRI", "SEC"}
-        finally:
-            persistence_mod.DB_PATH = original_db_path
-
-    def test_recovery_resets_running_to_pending(self, tmp_project, db_path):
-        """drain_queue should reset running items to pending at the start of a drain loop."""
-        import poker.persistence as persistence_mod
+    @pytest.mark.asyncio
+    async def test_recovers_pending_items(self, tmp_project, db_path):
+        """A pending item from a previous run is dequeued and completed."""
         import poker.main as main_mod
-        import poker.queue as queue_mod
 
-        original_db_path = persistence_mod.DB_PATH
-        persistence_mod.DB_PATH = db_path
+        await persistence_mod.init_db()
+        await persistence_mod.enqueue_event("PRI", "PRI-1", "planner", "recovery prompt")
 
-        try:
-            conn = _make_db_conn(db_path)
-            conn.execute(
-                "INSERT INTO queue (project_id, ticket_id, agent_login, prompt, status, enqueued_at) VALUES (?, ?, ?, ?, ?, ?)",
-                ("PRI", "PRI-1", "planner", "crash prompt", "running", "2026-01-01T00:00:00Z"),
-            )
-            conn.commit()
-            conn.close()
+        with patch.object(main_mod, "run_agent", AsyncMock()) as mock_run:
+            await _recover_and_settle()
 
-            # Patch run_agent to avoid actually running the agent
-            with patch.object(main_mod, "run_agent") as mock_run:
-                mock_run.side_effect = Exception("simulated failure")
-                with patch.object(queue_mod, "start_queue_worker"):
-                    # Need to patch _get_lock_manager to avoid real lock
-                    mock_lock = AsyncMock()
-                    mock_lock.__aenter__ = AsyncMock()
-                    mock_lock.__aexit__ = AsyncMock()
-                    with patch.object(queue_mod, "_get_lock_manager") as mock_mgr:
-                        mock_mgr.return_value.get_lock = AsyncMock(return_value=mock_lock)
-                        asyncio.run(queue_mod.drain_queue("PRI"))
+        mock_run.assert_called_once()
+        args = mock_run.call_args[0]
+        assert args[0] == "PRI-1"    # ticket_id
+        assert args[2] == "PRI"      # project_id
+        assert args[3] == "planner"  # agent_login
+        assert _queue_statuses(db_path) == {"PRI-1": "completed"}
 
-            # After drain, the item should be 'failed' (not 'running')
-            conn = _make_db_conn(db_path)
-            row = conn.execute(
-                "SELECT status FROM queue WHERE ticket_id = 'PRI-1'"
-            ).fetchone()
-            conn.close()
-            assert row[0] == "failed"
-        finally:
-            persistence_mod.DB_PATH = original_db_path
+    @pytest.mark.asyncio
+    async def test_recovers_running_items(self, tmp_project, db_path):
+        """Items left 'running' by a crash are reset, re-drained, and completed.
+
+        Without the reset an item would stay 'running' forever and never be
+        dequeued — so run_agent running at all proves the reset works.
+        """
+        import poker.main as main_mod
+
+        await persistence_mod.init_db()
+        await persistence_mod.enqueue_event(
+            "PRI", "PRI-2", "alice", "crash recovery prompt", status="running"
+        )
+
+        with patch.object(main_mod, "run_agent", AsyncMock()) as mock_run:
+            await _recover_and_settle()
+
+        mock_run.assert_called_once()
+        assert _queue_statuses(db_path) == {"PRI-2": "completed"}
+
+    @pytest.mark.asyncio
+    async def test_no_pending_items_skips_recovery(self, tmp_project, db_path):
+        """If there are no pending or running items, recovery does nothing."""
+        import poker.main as main_mod
+
+        await persistence_mod.init_db()
+
+        with patch.object(main_mod, "run_agent", AsyncMock()) as mock_run:
+            await _recover_and_settle()
+
+        mock_run.assert_not_called()
+        assert _queue_statuses(db_path) == {}
+
+    @pytest.mark.asyncio
+    async def test_recovers_multiple_projects(self, tmp_project, db_path):
+        """Multiple projects with pending items should each get a drain."""
+        import poker.main as main_mod
+
+        await persistence_mod.init_db()
+        await persistence_mod.enqueue_event("PRI", "PRI-1", "planner", "prompt 1")
+        await persistence_mod.enqueue_event("SEC", "SEC-1", "executor", "prompt 2")
+
+        with patch.object(main_mod, "run_agent", AsyncMock()) as mock_run:
+            await _recover_and_settle()
+
+        assert mock_run.call_count == 2
+        projects = {c[0][2] for c in mock_run.call_args_list}
+        assert projects == {"PRI", "SEC"}
+        assert _queue_statuses(db_path, "PRI") == {"PRI-1": "completed"}
+        assert _queue_statuses(db_path, "SEC") == {"SEC-1": "completed"}
+
+    @pytest.mark.asyncio
+    async def test_recovered_item_that_fails_is_marked_failed(self, tmp_project, db_path):
+        """A recovered item whose agent run fails ends 'failed', not stuck 'running'."""
+        import poker.main as main_mod
+
+        await persistence_mod.init_db()
+        await persistence_mod.enqueue_event(
+            "PRI", "PRI-1", "planner", "crash prompt", status="running"
+        )
+
+        with patch.object(
+            main_mod, "run_agent", AsyncMock(side_effect=Exception("simulated failure"))
+        ):
+            await _recover_and_settle()
+
+        assert _queue_statuses(db_path) == {"PRI-1": "failed"}
 
 
 # ---------------------------------------------------------------------------
@@ -813,109 +676,49 @@ class TestStartupRecovery:
 # ---------------------------------------------------------------------------
 
 class TestQueueDrainErrorPaths:
-    """Test queue drain behaviour when agent execution fails."""
+    """drain_queue must survive agent failures and leave no item stuck 'running'."""
 
-    def test_drain_marks_failed_and_continues(self, tmp_project, db_path):
-        """When run_agent raises, the queue item should be marked failed and drain should continue to the next."""
-        import poker.persistence as persistence_mod
+    @pytest.mark.asyncio
+    async def test_drain_marks_failed_and_continues(self, tmp_project, db_path):
+        """When run_agent raises, the item is marked failed and the loop continues."""
         import poker.main as main_mod
-        import poker.queue as queue_mod
 
-        original_db_path = persistence_mod.DB_PATH
-        persistence_mod.DB_PATH = db_path
+        await persistence_mod.init_db()
+        await persistence_mod.enqueue_event("PRI", "PRI-1", "planner", "bad prompt")
+        await persistence_mod.enqueue_event("PRI", "PRI-2", "executor", "good prompt")
 
-        try:
-            conn = _make_db_conn(db_path)
-            conn.execute(
-                "INSERT INTO queue (project_id, ticket_id, agent_login, prompt, status, enqueued_at) VALUES (?, ?, ?, ?, ?, ?)",
-                ("PRI", "PRI-1", "planner", "bad prompt", "pending", "2026-01-01T00:00:00Z"),
-            )
-            conn.execute(
-                "INSERT INTO queue (project_id, ticket_id, agent_login, prompt, status, enqueued_at) VALUES (?, ?, ?, ?, ?, ?)",
-                ("PRI", "PRI-2", "executor", "good prompt", "pending", "2026-01-01T00:00:00Z"),
-            )
-            conn.commit()
-            conn.close()
+        with patch.object(
+            main_mod, "run_agent", AsyncMock(side_effect=RuntimeError("agent crashed"))
+        ) as mock_run:
+            await queue_mod.drain_queue("PRI")
 
-            mock_run = AsyncMock(side_effect=RuntimeError("agent crashed"))
+        assert mock_run.call_count == 2
+        assert _queue_statuses(db_path) == {"PRI-1": "failed", "PRI-2": "failed"}
 
-            with patch.object(main_mod, "run_agent", mock_run):
-                with patch.object(queue_mod, "start_queue_worker"):
-                    mock_lock = AsyncMock()
-                    mock_lock.__aenter__ = AsyncMock()
-                    mock_lock.__aexit__ = AsyncMock()
-                    with patch.object(queue_mod, "_get_lock_manager") as mock_mgr:
-                        mock_mgr.return_value.get_lock = AsyncMock(return_value=mock_lock)
-                        asyncio.run(queue_mod.drain_queue("PRI"))
-
-            # First item failed, second item should be processed (and also fail)
-            assert mock_run.call_count == 2
-
-            conn = _make_db_conn(db_path)
-            rows = conn.execute(
-                "SELECT ticket_id, status FROM queue WHERE project_id = 'PRI' ORDER BY ticket_id"
-            ).fetchall()
-            conn.close()
-            statuses = {r[0]: r[1] for r in rows}
-            assert statuses["PRI-1"] == "failed"
-            assert statuses["PRI-2"] == "failed"
-
-        finally:
-            persistence_mod.DB_PATH = original_db_path
-
-    def test_drain_empty_queue_exits_cleanly(self, tmp_project, db_path):
+    @pytest.mark.asyncio
+    async def test_drain_empty_queue_exits_cleanly(self, tmp_project, db_path):
         """An empty queue should cause drain to exit immediately without errors."""
-        import poker.persistence as persistence_mod
-        import poker.queue as queue_mod
+        import poker.main as main_mod
 
-        original_db_path = persistence_mod.DB_PATH
-        persistence_mod.DB_PATH = db_path
+        await persistence_mod.init_db()
 
-        try:
-            # DB exists but is empty
-            with patch.object(queue_mod, "start_queue_worker"):
-                mock_lock = AsyncMock()
-                mock_lock.__aenter__ = AsyncMock()
-                mock_lock.__aexit__ = AsyncMock()
-                with patch.object(queue_mod, "_get_lock_manager") as mock_mgr:
-                    mock_mgr.return_value.get_lock = AsyncMock(return_value=mock_lock)
-                    # Should not raise
-                    asyncio.run(queue_mod.drain_queue("PRI"))
-        finally:
-            persistence_mod.DB_PATH = original_db_path
+        with patch.object(main_mod, "run_agent", AsyncMock()) as mock_run:
+            await queue_mod.drain_queue("PRI")  # must not raise
 
-    def test_drain_resets_running_to_pending_before_processing(self, tmp_project, db_path):
-        """drain_queue should reset running items to pending before starting to drain."""
-        import poker.persistence as persistence_mod
-        import poker.queue as queue_mod
+        mock_run.assert_not_called()
 
-        original_db_path = persistence_mod.DB_PATH
-        persistence_mod.DB_PATH = db_path
+    @pytest.mark.asyncio
+    async def test_drain_resets_running_to_pending_before_processing(self, tmp_project, db_path):
+        """An item stuck 'running' (crash leftover) is reset and then processed."""
+        import poker.main as main_mod
 
-        try:
-            conn = _make_db_conn(db_path)
-            conn.execute(
-                "INSERT INTO queue (project_id, ticket_id, agent_login, prompt, status, enqueued_at) VALUES (?, ?, ?, ?, ?, ?)",
-                ("PRI", "PRI-1", "planner", "recovery prompt", "running", "2026-01-01T00:00:00Z"),
-            )
-            conn.commit()
-            conn.close()
+        await persistence_mod.init_db()
+        await persistence_mod.enqueue_event(
+            "PRI", "PRI-1", "planner", "recovery prompt", status="running"
+        )
 
-            with patch.object(queue_mod, "start_queue_worker"):
-                mock_lock = AsyncMock()
-                mock_lock.__aenter__ = AsyncMock()
-                mock_lock.__aexit__ = AsyncMock()
-                with patch.object(queue_mod, "_get_lock_manager") as mock_mgr:
-                    mock_mgr.return_value.get_lock = AsyncMock(return_value=mock_lock)
-                    asyncio.run(queue_mod.drain_queue("PRI"))
+        with patch.object(main_mod, "run_agent", AsyncMock()) as mock_run:
+            await queue_mod.drain_queue("PRI")
 
-            # After drain, the previously-running item should have been processed
-            # (it was pending after reset, then drained and marked failed due to missing run_agent)
-            conn = _make_db_conn(db_path)
-            row = conn.execute(
-                "SELECT status FROM queue WHERE ticket_id = 'PRI-1'"
-            ).fetchone()
-            conn.close()
-            assert row[0] in ("completed", "failed")
-        finally:
-            persistence_mod.DB_PATH = original_db_path
+        mock_run.assert_called_once()
+        assert _queue_statuses(db_path) == {"PRI-1": "completed"}

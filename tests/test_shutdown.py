@@ -1,15 +1,21 @@
-"""Tests for graceful shutdown — PKR-55: Thread deadlock on shutdown."""
+"""Tests for graceful shutdown — PKR-55: Thread deadlock on shutdown.
+
+These exercise the real ``main.lifespan`` instead of re-implementing its
+shutdown block inline: queue workers registered through the real
+``start_queue_worker`` must be cancelled, and the ACP session manager and
+database must be closed even when an earlier shutdown step fails.
+"""
 
 import asyncio
-import sys
-from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+from contextlib import contextmanager
+from unittest.mock import AsyncMock, patch
 
 import pytest
+from fastapi import FastAPI
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-
-from poker.queue import _queue_workers, _get_worker_spawn_lock, drain_queue
+from poker import main as main_mod
+from poker import queue as queue_mod
+from poker.queue import _queue_workers
 
 
 @pytest.fixture(autouse=True)
@@ -24,142 +30,78 @@ def _clear_queue_state():
     _queue_workers.clear()
 
 
+@contextmanager
+def _lifespan_patches():
+    """Patch the lifespan's external dependencies; persistence stays real.
+
+    ``init_db`` runs for real so startup and shutdown open and close a real
+    database connection (isolated to a tmp path by the conftest).
+    """
+    with (
+        patch.object(main_mod, "get_config", return_value={"projects": {}}),
+        patch.object(main_mod, "init_acp", AsyncMock()),
+        patch.object(main_mod, "recover_pending_queue", AsyncMock()),
+    ):
+        yield
+
+
 class TestShutdownCancelsQueueWorkers:
     """Verify that shutdown cancels all queue worker tasks."""
 
     @pytest.mark.asyncio
-    async def test_queue_worker_is_cancelled_on_shutdown(self, db_path):
-        """A running queue worker task is cancelled during shutdown."""
-        from poker.persistence import close_db, init_db
+    async def test_registered_workers_are_cancelled_on_shutdown(self):
+        """Tasks started by start_queue_worker are cancelled at shutdown."""
 
-        # Point the DB at the test path so the worker has something to dequeue.
-        import poker.persistence as persistence_mod
-        original_path = persistence_mod.DB_PATH
-        persistence_mod.DB_PATH = db_path
+        async def _blocking_drain(project_id, acp_session_manager=None):
+            await asyncio.Event().wait()  # stands in for a long-running drain
 
-        try:
-            await init_db()
+        with (
+            patch.object(queue_mod, "drain_queue", _blocking_drain),
+            _lifespan_patches(),
+        ):
+            async with main_mod.lifespan(FastAPI()):
+                await queue_mod.start_queue_worker("PRI")
+                await queue_mod.start_queue_worker("SEC")
+                workers = dict(_queue_workers)
+                assert set(workers) == {"PRI", "SEC"}
 
-            # Simulate a queue worker task for a project.
-            mock_task = MagicMock()
-            mock_task.done.return_value = False
-            mock_task.cancelled.return_value = False
-            _queue_workers["TEST"] = mock_task
-
-            # Execute the shutdown logic from main.py.
-            async with await _get_worker_spawn_lock():
-                for task in _queue_workers.values():
-                    task.cancel()
-                _queue_workers.clear()
-
-            assert "TEST" not in _queue_workers
-            mock_task.cancel.assert_called_once()
-        finally:
-            persistence_mod.DB_PATH = original_path
-            await close_db()
-
-    @pytest.mark.asyncio
-    async def test_no_orphaned_tasks_after_shutdown(self, db_path):
-        """After shutdown, _queue_workers dict is empty."""
-        from poker.persistence import close_db, init_db
-
-        import poker.persistence as persistence_mod
-        original_path = persistence_mod.DB_PATH
-        persistence_mod.DB_PATH = db_path
-
-        try:
-            await init_db()
-
-            # Add multiple simulated workers.
-            for pid in ["PROJ1", "PROJ2", "PROJ3"]:
-                _queue_workers[pid] = AsyncMock()
-
-            async with await _get_worker_spawn_lock():
-                for task in _queue_workers.values():
-                    task.cancel()
-                _queue_workers.clear()
-
-            assert len(_queue_workers) == 0
-        finally:
-            persistence_mod.DB_PATH = original_path
-            await close_db()
+        # Let the cancelled tasks process their cancellation, then verify
+        # they were actually cancelled and the registry was emptied.
+        await asyncio.gather(*workers.values(), return_exceptions=True)
+        assert _queue_workers == {}
+        assert all(task.cancelled() for task in workers.values())
 
 
 class TestShutdownExceptionIsolation:
     """Verify that each shutdown step is individually wrapped."""
 
     @pytest.mark.asyncio
-    async def test_db_closes_when_acp_close_raises(self, db_path):
-        """close_db is called even if ACP session manager close raises."""
-        from poker.persistence import close_db, init_db
-        from poker.acp import session_manager
-
+    async def test_database_closes_when_acp_close_raises(self):
+        """close_db runs even if the ACP session manager close raises."""
+        import poker.acp.session_manager as sm_mod
         import poker.persistence as persistence_mod
-        original_path = persistence_mod.DB_PATH
-        persistence_mod.DB_PATH = db_path
 
-        try:
-            await init_db()
+        failing_sm = AsyncMock()
+        failing_sm.close = AsyncMock(side_effect=RuntimeError("simulated close failure"))
+        sm_mod.acp_session_manager = failing_sm
 
-            # Mock the ACP session manager to raise.
-            mock_acp = AsyncMock()
-            mock_acp.close = AsyncMock(side_effect=RuntimeError("simulated close failure"))
-            original_sm = session_manager.acp_session_manager
-            session_manager.acp_session_manager = mock_acp
+        with _lifespan_patches():
+            async with main_mod.lifespan(FastAPI()):
+                # Startup opened a real database connection (isolated to tmp).
+                assert persistence_mod._db_conn is not None
 
-            # Execute the shutdown logic.
-            if session_manager.acp_session_manager:
-                try:
-                    await session_manager.acp_session_manager.close()
-                except Exception:
-                    pass
-            await close_db()
-
-            mock_acp.close.assert_called_once()
-            # close_db should have run without raising.
-        finally:
-            session_manager.acp_session_manager = original_sm
-            persistence_mod.DB_PATH = original_path
-
-
-class TestRealQueueWorkerCancellation:
-    """Integration-style test with a real asyncio task."""
+        failing_sm.close.assert_awaited_once()
+        # The failing ACP close must not prevent the database from closing.
+        assert persistence_mod._db_conn is None
 
     @pytest.mark.asyncio
-    async def test_real_task_is_cancelled(self, db_path):
-        """A real asyncio.Task created by drain_queue is cancelled."""
-        from poker.persistence import close_db, init_db, enqueue_event
-
-        import poker.persistence as persistence_mod
-        original_path = persistence_mod.DB_PATH
-        persistence_mod.DB_PATH = db_path
-
-        try:
-            await init_db()
-
-            # Enqueue a single item so drain_queue picks it up.
-            await enqueue_event("TEST", "TICK-1", "test-agent", "test prompt")
-
-            # Start a real queue worker.
-            task = asyncio.create_task(drain_queue("TEST"))
-            _queue_workers["TEST"] = task
-
-            # Let the worker pick up the item and start running.
-            await asyncio.sleep(0.1)
-
-            # Simulate shutdown cancellation.
-            async with await _get_worker_spawn_lock():
-                for t in _queue_workers.values():
-                    t.cancel()
-                _queue_workers.clear()
-
-            # Wait for the task to finish handling the cancellation.
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
-
-            assert task.done()
-        finally:
-            persistence_mod.DB_PATH = original_path
-            await close_db()
+    async def test_shutdown_succeeds_when_close_db_raises(self):
+        """A failing close_db must not break lifespan shutdown."""
+        with (
+            patch.object(
+                main_mod, "close_db", AsyncMock(side_effect=RuntimeError("db close failed"))
+            ),
+            _lifespan_patches(),
+        ):
+            async with main_mod.lifespan(FastAPI()):
+                pass  # shutdown must complete without raising

@@ -6,15 +6,11 @@ calls (YouTrack API and subprocess) mocked out.
 """
 
 import asyncio
-import json
-import sys
 from itertools import count
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
-
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -32,20 +28,15 @@ _sess_counter = count(1)
 # ---------------------------------------------------------------------------
 
 def _make_mock_acp():
-    """Create a minimally-mocked ACPClient with all async methods stubbed."""
-    acp = ACPClient.__new__(ACPClient)
-    acp._command = ["kimi", "acp"]
-    acp._agent_login = None
-    acp._token = None
-    acp._process = None
+    """Create an ACPClient whose subprocess-boundary methods are stubbed.
+
+    The real constructor is used so the client's internal state stays
+    consistent; only the methods that would talk to a real subprocess
+    (initialize, close, create_session, send_prompt) are mocked.
+    """
+    acp = ACPClient(["kimi", "acp"], agent_login="integration-test")
     acp._acp_session_id = "session_test_001"
-    acp._write_loop = None
-    acp._request_id = 0
-    acp._pending_responses = {}
-    acp._lock = asyncio.Lock()
-    acp._reader_task = None
-    acp.initialize = AsyncMock()
-    acp.close = AsyncMock()
+
     def _create_session_side_effect(*a, **kw):
         """Return existing session_id when loading, else create a new one."""
         session_id = kw.get("session_id")
@@ -53,18 +44,17 @@ def _make_mock_acp():
             return session_id  # session load → reuse existing ID
         return f"session_mock_{next(_sess_counter)}"  # session create → new ID
 
+    acp.initialize = AsyncMock()
+    acp.close = AsyncMock()
     acp.create_session = AsyncMock(side_effect=_create_session_side_effect)
     acp.send_prompt = AsyncMock()
     return acp
 
 
 def _make_mock_sm(db_path: Path, mock_acp: ACPClient) -> SessionManager:
-    """Create a SessionManager pointing at *db_path* with per-role ACP clients."""
-    sm = SessionManager.__new__(SessionManager)
-    sm.db_path = db_path
-    sm.active_sessions = {}
-    sm.agent_clients = {"planner": mock_acp, "executor": mock_acp, "alice": mock_acp}
-    sm._session_lock = asyncio.Lock()
+    """Create a real SessionManager pointing at *db_path* with per-role clients."""
+    sm = SessionManager(db_path)
+    sm.agent_clients.update({"planner": mock_acp, "executor": mock_acp, "alice": mock_acp})
     return sm
 
 
@@ -73,7 +63,7 @@ def integration_app(tmp_project, db_path):
     """FastAPI app with all global state patched to use temp paths and mocks.
 
     Yields (client, mocks_dict) where *client* is a TestClient and *mocks_dict*
-    contains references to the patchers so the caller can inspect call history.
+    contains references to the mocks so the caller can inspect call history.
     """
     real_acp = _make_mock_acp()
     real_sm = _make_mock_sm(db_path, real_acp)
@@ -102,15 +92,19 @@ def integration_app(tmp_project, db_path):
 
         app = FastAPI()
         register_webhook_routes(app)
-        client = TestClient(app)
-
-        yield client, {
-            "config": mock_config,
-            "acp": real_acp,
-            "session_manager": real_sm,
-            "db_path": db_path,
-            "role_clients": real_sm.agent_clients,
-        }
+        # Context-managed TestClient keeps one portal (and event loop) alive
+        # for the whole test: the webhook's fire-and-forget
+        # ``asyncio.create_task(start_queue_worker(...))`` then actually runs
+        # on that loop instead of being orphaned when a per-request portal
+        # shuts down (which produced 'coroutine never awaited' warnings).
+        with TestClient(app) as client:
+            yield client, {
+                "config": mock_config,
+                "acp": real_acp,
+                "session_manager": real_sm,
+                "db_path": db_path,
+                "role_clients": real_sm.agent_clients,
+            }
 
 
 # ---------------------------------------------------------------------------

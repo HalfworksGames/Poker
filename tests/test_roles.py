@@ -1,10 +1,5 @@
 """Tests for agent resolution functions."""
 
-import sys
-from pathlib import Path
-
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-
 from poker.roles import (
     validate_agents,
     resolve_agent,

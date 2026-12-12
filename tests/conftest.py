@@ -1,11 +1,9 @@
 """Shared fixtures for all tests."""
 
+import asyncio
 import json
-import os
 import sqlite3
-import tempfile
 from pathlib import Path
-from unittest.mock import AsyncMock
 
 import pytest
 
@@ -53,43 +51,56 @@ def db_path(tmp_path: Path) -> Path:
 
 @pytest.fixture()
 def sample_db(db_path: Path) -> None:
-    """Create a database with the current schema.
+    """Create a database with the production schema.
 
-    Tables are pre-created so async tests can rely on them existing without
-    needing to call _ensure_db first.  The sync connection is closed after
-    setup so aiosqlite can freely connect to the same file during tests.
+    The DDL comes from ``poker.persistence._SCHEMA`` (the single source of
+    truth) instead of a hand-written copy, so this fixture cannot drift from
+    the schema the application actually creates.  The sync connection is
+    closed after setup so aiosqlite can freely connect to the same file
+    during tests.
     """
+    import poker.persistence as persistence
+
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db_path))
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS sessions (
-            project_id     TEXT,
-            ticket_id      TEXT,
-            agent_login    TEXT,
-            acp_session_id TEXT PRIMARY KEY,
-            created_at     TIMESTAMP,
-            last_active_at TIMESTAMP,
-            UNIQUE(project_id, ticket_id, agent_login)
-        )
-        """
-    )
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS queue (
-            id           INTEGER PRIMARY KEY,
-            project_id   TEXT,
-            ticket_id    TEXT,
-            agent_login  TEXT,
-            prompt       TEXT,
-            status       TEXT CHECK(status IN ('pending', 'running', 'completed', 'failed')),
-            enqueued_at  TIMESTAMP
-        )
-        """
-    )
+    conn.executescript(persistence._SCHEMA)
     conn.commit()
     conn.close()
+
+
+@pytest.fixture(autouse=True)
+def _isolate_db(db_path: Path, monkeypatch):
+    """Point the persistence layer at a throwaway database for every test.
+
+    Tests that need their own database file use the ``db_path`` fixture;
+    this guarantees that stray persistence calls (e.g. health checks) can
+    never touch the real ``~/.cache/poker/poker.db``.
+    """
+    import poker.persistence as persistence
+
+    monkeypatch.setattr(persistence, "DB_PATH", db_path)
+    yield
+
+
+@pytest.fixture(autouse=True)
+def _uninitialise_acp():
+    """Reset the ACP session manager globals before and after every test.
+
+    ``init_acp()`` updates ``poker.acp.session_manager.acp_session_manager``
+    but not the package-level re-export ``poker.acp.acp_session_manager``,
+    so both are reset here; production code reads either (the health check
+    reads the package attribute).
+    """
+    import poker.acp
+    from poker.acp import session_manager as sm_mod
+
+    saved_sm = sm_mod.acp_session_manager
+    saved_pkg = poker.acp.acp_session_manager
+    sm_mod.acp_session_manager = None
+    poker.acp.acp_session_manager = None
+    yield
+    sm_mod.acp_session_manager = saved_sm
+    poker.acp.acp_session_manager = saved_pkg
 
 
 @pytest.fixture(autouse=True)
@@ -104,14 +115,9 @@ def _clear_config_cache():
 def pytest_sessionfinish(session, exitstatus):
     """Close the shared aiosqlite connection at session teardown so its
     background thread does not survive past the test run and cause a hang."""
-    import asyncio
-
     from poker import persistence
 
     try:
         asyncio.run(persistence.close_db())
     except Exception:
         pass
-
-
-
