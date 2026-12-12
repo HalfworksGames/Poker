@@ -7,6 +7,7 @@ from .logging_config import get_logger
 from .persistence import (
     dequeue_next_event,
     get_active_projects,
+    get_pending_count,
     reset_running_items,
     update_queue_status,
 )
@@ -48,6 +49,7 @@ async def drain_queue(
 
     lock = await _get_lock_manager().get_lock(project_id)
     logger.info("Starting drain loop for project '%s'", project_id)
+    cancelled = False
     try:
         async with lock:
             # Reset any 'running' items (from crash) to 'pending' before draining.
@@ -75,9 +77,27 @@ async def drain_queue(
                     logger.exception("Failed queue item %s for %s — continuing to next", queue_id, ticket_id)
 
             logger.info("Drain loop finished for project '%s' — queue empty", project_id)
+    except asyncio.CancelledError:
+        # Shutdown cancels this task (main.py lifespan): do NOT respawn —
+        # shutdown owns the registry and is about to close the database and
+        # ACP clients.  Leftover pending items are recovered at next startup.
+        cancelled = True
+        raise
     finally:
+        # Pop BEFORE re-checking the pending count: an enqueue racing this
+        # teardown either commits before the pop (the count below sees it and
+        # this worker respawns) or after (its start_queue_worker call then
+        # sees the empty registry and spawns its own worker) — the event is
+        # never stranded.  The check itself runs outside the spawn lock
+        # because start_queue_worker re-acquires it.
         async with await _get_worker_spawn_lock():
             _queue_workers.pop(project_id, None)
+        if not cancelled and await get_pending_count(project_id) > 0:
+            logger.info(
+                "Pending events remain for project '%s' after worker exit — respawning worker",
+                project_id,
+            )
+            await start_queue_worker(project_id, acp_session_manager=acp_session_manager)
 
 
 async def recover_pending_queue() -> None:

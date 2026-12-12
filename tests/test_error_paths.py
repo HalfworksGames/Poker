@@ -873,3 +873,121 @@ class TestQueueDrainErrorPaths:
 
         mock_run.assert_called_once()
         assert _queue_statuses(db_path) == {"PRI-1": "completed"}
+
+
+# ---------------------------------------------------------------------------
+# Queue worker exit-race tests (PKR-60)
+# ---------------------------------------------------------------------------
+
+class TestWorkerExitRace:
+    """An event enqueued while a drain worker is tearing down must not be
+    stranded.
+
+    ``drain_queue`` decides to exit when the queue looks empty, but it only
+    removes itself from ``_queue_workers`` later in its ``finally`` block —
+    after yielding on the project-lock release and the spawn lock.  A webhook
+    in that window calls ``start_queue_worker``, sees the dying worker still
+    registered, and no-ops; the worker then pops and exits, leaving the event
+    ``pending`` forever (until the next comment or a restart).  The fix pops
+    the registry entry first, then re-checks the pending count and respawns a
+    replacement worker.
+    """
+
+    @pytest.mark.asyncio
+    async def test_event_enqueued_during_exit_window_is_not_stranded(
+        self, tmp_project, db_path
+    ):
+        """The exiting worker respawns a replacement that drains the event."""
+        import poker.main as main_mod
+
+        await persistence_mod.init_db()
+
+        deciding_to_exit = asyncio.Event()  # worker parked at its final dequeue
+        release_exit = asyncio.Event()      # let that dequeue return None
+        dequeue_calls = 0
+        real_dequeue = queue_mod.dequeue_next_event
+
+        async def racing_dequeue(project_id):
+            nonlocal dequeue_calls
+            dequeue_calls += 1
+            if dequeue_calls == 1:
+                # The queue looked empty: the worker breaks out of its loop
+                # and heads for teardown.  Park it here so the webhook can
+                # enqueue *and* kick the worker while it is still registered
+                # — the exact stranding condition — before the dequeue
+                # finally returns None.
+                deciding_to_exit.set()
+                await release_exit.wait()
+                return None
+            return await real_dequeue(project_id)
+
+        with (
+            patch.object(main_mod, "run_agent", AsyncMock()) as mock_run,
+            patch.object(queue_mod, "dequeue_next_event", racing_dequeue),
+        ):
+            await queue_mod.start_queue_worker("PRI")
+            worker = queue_mod._queue_workers["PRI"]
+            await deciding_to_exit.wait()
+
+            # The webhook fires inside the exit window: enqueue the event,
+            # then kick the worker — the kick no-ops because the dying
+            # worker is still in the registry.
+            await persistence_mod.enqueue_event("PRI", "PRI-60", "planner", "racing prompt")
+            await queue_mod.start_queue_worker("PRI")
+
+            release_exit.set()
+            await worker  # the dying worker finishes its teardown
+
+            try:
+                # The fix: it popped itself, found the pending event in the
+                # re-check, and registered a replacement worker.
+                assert "PRI" in queue_mod._queue_workers, (
+                    "exiting worker left no replacement — the event is stranded"
+                )
+                replacement = queue_mod._queue_workers["PRI"]
+                await replacement
+
+                assert mock_run.call_count == 1
+                assert _queue_statuses(db_path) == {"PRI-60": "completed"}
+                assert queue_mod._queue_workers == {}
+            finally:
+                # Never leak a live worker into the next test.
+                for task in list(queue_mod._queue_workers.values()):
+                    if isinstance(task, asyncio.Task) and not task.done():
+                        task.cancel()
+                queue_mod._queue_workers.clear()
+
+    @pytest.mark.asyncio
+    async def test_cancelled_worker_does_not_respawn(self, tmp_project, db_path):
+        """A cancelled worker must not respawn.
+
+        Shutdown (main.py lifespan) cancels drain tasks and then closes the
+        database and ACP clients; a replacement spawned by the cancelled
+        worker's teardown would run against closed resources.  Leftover
+        pending items are recovered at the next startup instead.
+        """
+        import poker.main as main_mod
+
+        await persistence_mod.init_db()
+        await persistence_mod.enqueue_event("PRI", "PRI-61", "planner", "first prompt")
+        await persistence_mod.enqueue_event("PRI", "PRI-62", "planner", "second prompt")
+
+        in_run_agent = asyncio.Event()
+
+        async def blocking_run_agent(*args, **kwargs):
+            in_run_agent.set()
+            await asyncio.Event().wait()  # stand in for a long agent turn
+
+        with patch.object(main_mod, "run_agent", blocking_run_agent):
+            await queue_mod.start_queue_worker("PRI")
+            worker = queue_mod._queue_workers["PRI"]
+            await in_run_agent.wait()  # worker holds the project lock, PRI-61 running
+
+            worker.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await worker
+
+            # No replacement was spawned; PRI-62 stays pending for startup
+            # recovery rather than being drained against closed resources.
+            assert queue_mod._queue_workers == {}
+            assert _queue_statuses(db_path) == {"PRI-61": "running", "PRI-62": "pending"}
