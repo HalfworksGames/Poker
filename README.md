@@ -1,6 +1,6 @@
 # Agent Poker
 
-A lightweight webhook middleware that bridges **JetBrains YouTrack** and AI coding agents via the **Agent Control Protocol (ACP)**. It receives event notifications from YouTrack, routes them to the correct agent based on `@<agent_login>` mentions, and manages persistent ACP sessions so each agent maintains context across interactions.
+A lightweight webhook middleware that bridges **JetBrains YouTrack** and AI coding agents via the **Agent Client Protocol (ACP)**. It receives event notifications from YouTrack, routes them to the correct agent based on `@<agent_login>` mentions, and manages persistent ACP sessions so each agent maintains context across interactions.
 
 ---
 

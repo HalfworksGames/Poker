@@ -2,7 +2,7 @@
 
 ## Overview
 
-Agent Poker is a lightweight webhook middleware that bridges **JetBrains YouTrack** and AI coding agents via the **Agent Control Protocol (ACP)**. It receives event notifications from YouTrack, routes them to the correct agent based on `@<agent_login>` mentions, and manages persistent ACP sessions so each agent maintains context across interactions.
+Agent Poker is a lightweight webhook middleware that bridges **JetBrains YouTrack** and AI coding agents via the **Agent Client Protocol (ACP)**. It receives event notifications from YouTrack, routes them to the correct agent based on `@<agent_login>` mentions, and manages persistent ACP sessions so each agent maintains context across interactions.
 
 ## Architecture
 
@@ -39,7 +39,7 @@ poker/                    # Application source
 ├── persistence.py        # SQLite persistence (sessions + queue tables)
 ├── prompts.py            # Prompt template formatter for YouTrack mentions
 ├── roles.py              # Agent validation and resolution
-└── acp/                  # Agent Control Protocol client
+└── acp/                  # Agent Client Protocol client
     ├── client.py         # ACPClient — subprocess-based JSON-RPC 2.0 client
     └── session_manager.py  # SessionManager — session lifecycle + agent registry
 
