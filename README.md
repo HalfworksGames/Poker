@@ -41,6 +41,9 @@ Poker looks for the configuration file in the current working directory.
 | `acp.timeout` | Timeout in seconds for ACP agent requests. Default: `300.0`. |
 | `projects` | Map of YouTrack project keys to local absolute directory paths. |
 
+> [!NOTE]
+> `acp.command` also determines **which ACP server owns your agent sessions**. Session IDs are persisted per `(project, ticket, agent)` and resumed via `session/load` — switching to a different ACP server invalidates all existing sessions, because the new server does not recognize the stored IDs.
+
 ### Project Config (`.poker.json`)
 
 Create `.poker.json` inside each project directory to define agents and their skills:
