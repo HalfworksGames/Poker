@@ -60,9 +60,9 @@ def _make_app_for_webhook(tmp_project):
 async def _recover_and_settle():
     """Run startup recovery, then await the drain tasks it spawns.
 
-    ``recover_pending_queue()`` creates fire-and-forget tasks (see PKR-64);
-    tests must gather them before the event loop closes or the recovered
-    drains never run to completion.
+    ``recover_pending_queue()`` starts workers via ``start_queue_worker``;
+    tests must gather the spawned tasks before the event loop closes or the
+    recovered drains never run to completion.
     """
     await queue_mod.recover_pending_queue()
     others = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
@@ -820,6 +820,135 @@ class TestStartupRecovery:
             await _recover_and_settle()
 
         assert _queue_statuses(db_path) == {"PRI-1": "failed"}
+
+    @pytest.mark.asyncio
+    async def test_recovery_workers_are_tracked_and_cancelled_without_respawn(
+        self, tmp_project, db_path
+    ):
+        """Recovery workers must be registered so shutdown can cancel them.
+
+        PKR-64: ``recover_pending_queue`` used to spawn bare
+        ``asyncio.create_task(drain_queue(pid))`` tasks that never entered
+        ``_queue_workers``.  The lifespan shutdown loop cancels exactly the
+        registered tasks, so recovery workers kept running while the ACP
+        clients and the database were being closed underneath them.
+        Registered workers must also honour the cancellation guard: a
+        cancelled recovery worker does not respawn — leftover pending items
+        survive to the next startup's recovery instead.
+        """
+        import poker.main as main_mod
+
+        await persistence_mod.init_db()
+        await persistence_mod.enqueue_event("PRI", "PRI-64", "planner", "first prompt")
+        await persistence_mod.enqueue_event("PRI", "PRI-65", "planner", "second prompt")
+
+        in_run_agent = asyncio.Event()
+
+        async def blocking_run_agent(*args, **kwargs):
+            in_run_agent.set()
+            await asyncio.Event().wait()  # stand in for a long agent turn
+
+        strays: list[asyncio.Task] = []
+        try:
+            with patch.object(main_mod, "run_agent", blocking_run_agent):
+                await queue_mod.recover_pending_queue()
+                await in_run_agent.wait()  # recovery worker holds the project lock
+
+                # Snapshot every still-running drain task — tracked or not —
+                # so the test can always clean them up.
+                strays = [
+                    t for t in asyncio.all_tasks()
+                    if t is not asyncio.current_task() and not t.done()
+                ]
+
+                assert "PRI" in queue_mod._queue_workers, (
+                    "recovery worker is untracked — the shutdown cancel loop "
+                    "iterates _queue_workers and would miss it"
+                )
+
+                worker = queue_mod._queue_workers["PRI"]
+                worker.cancel()  # simulate the lifespan shutdown cancel loop
+                with pytest.raises(asyncio.CancelledError):
+                    await worker
+        finally:
+            for task in list(queue_mod._queue_workers.values()):
+                if isinstance(task, asyncio.Task) and not task.done():
+                    task.cancel()
+            queue_mod._queue_workers.clear()
+            for task in strays:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*strays, return_exceptions=True)
+
+        # Cancellation guard: no respawn storm against closed resources;
+        # PRI-65 stays pending for the next startup's recovery.
+        assert queue_mod._queue_workers == {}
+        assert _queue_statuses(db_path) == {"PRI-64": "running", "PRI-65": "pending"}
+
+    @pytest.mark.asyncio
+    async def test_webhook_kick_during_recovery_does_not_double_spawn(
+        self, tmp_project, db_path
+    ):
+        """A webhook kick while a recovery worker runs must not double-spawn.
+
+        PKR-64: the untracked recovery task was invisible to
+        ``start_queue_worker``'s tracked-check, so a webhook arriving during
+        startup spawned a second worker for the same project.
+        """
+        import poker.main as main_mod
+
+        await persistence_mod.init_db()
+        await persistence_mod.enqueue_event("PRI", "PRI-64", "planner", "prompt")
+
+        in_run_agent = asyncio.Event()
+
+        async def blocking_run_agent(*args, **kwargs):
+            in_run_agent.set()
+            await asyncio.Event().wait()  # stand in for a long agent turn
+
+        # Count how many drain coroutines actually start.  Both
+        # recover_pending_queue and start_queue_worker resolve ``drain_queue``
+        # from this module's globals, so the patch sees every spawn.
+        drain_calls = 0
+        real_drain = queue_mod.drain_queue
+
+        async def counting_drain(project_id, acp_session_manager=None):
+            nonlocal drain_calls
+            drain_calls += 1
+            return await real_drain(project_id, acp_session_manager=acp_session_manager)
+
+        strays: list[asyncio.Task] = []
+        try:
+            with (
+                patch.object(main_mod, "run_agent", blocking_run_agent),
+                patch.object(queue_mod, "drain_queue", counting_drain),
+            ):
+                await queue_mod.recover_pending_queue()
+                await in_run_agent.wait()  # recovery worker holds the project lock
+
+                strays = [
+                    t for t in asyncio.all_tasks()
+                    if t is not asyncio.current_task() and not t.done()
+                ]
+
+                # The webhook arrives while the recovery worker is mid-turn:
+                # its kick must be deduped against the registered worker.
+                await queue_mod.start_queue_worker("PRI")
+                await asyncio.sleep(0)  # let a freshly spawned task start
+
+                assert drain_calls == 1, (
+                    f"webhook kick double-spawned the worker "
+                    f"({drain_calls} drains started for project PRI)"
+                )
+        finally:
+            for task in list(queue_mod._queue_workers.values()):
+                if isinstance(task, asyncio.Task) and not task.done():
+                    task.cancel()
+            queue_mod._queue_workers.clear()
+            for task in strays:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*strays, return_exceptions=True)
 
 
 # ---------------------------------------------------------------------------

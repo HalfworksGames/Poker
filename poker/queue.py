@@ -100,11 +100,20 @@ async def drain_queue(
             await start_queue_worker(project_id, acp_session_manager=acp_session_manager)
 
 
-async def recover_pending_queue() -> None:
+async def recover_pending_queue(
+    acp_session_manager: "SessionManager | None" = None,
+) -> None:
     """Find all pending queue items for all projects and kick off workers.
 
     Called at server startup to recover work that was in-flight before
-    the server was shut down.
+    the server was shut down.  Workers are started through
+    ``start_queue_worker`` — NOT bare ``asyncio.create_task`` — so they are
+    registered in ``_queue_workers``: the lifespan shutdown loop cancels
+    exactly those tasks, and a webhook kick during startup is deduped
+    against them instead of double-spawning a worker for the same project.
+
+    *acp_session_manager* is threaded through to each drain for dependency
+    injection, matching ``start_queue_worker``.
     """
     logger.info("Recovering pending queue items from previous run…")
     project_ids = await get_active_projects()
@@ -114,7 +123,7 @@ async def recover_pending_queue() -> None:
 
     for pid in project_ids:
         logger.info("Scheduling recovery drain for project '%s'", pid)
-        asyncio.create_task(drain_queue(pid))
+        await start_queue_worker(pid, acp_session_manager=acp_session_manager)
 
 
 async def start_queue_worker(

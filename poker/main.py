@@ -176,7 +176,10 @@ async def lifespan(_app: FastAPI):
 
     # Store session manager in app.state for DI consumption.
     _app.state.acp_session_manager = session_manager.acp_session_manager
-    await recover_pending_queue()
+    # Thread the session manager into recovery explicitly, matching how
+    # start_queue_worker/drain_queue receive it — the recovery workers run
+    # as background tasks and should not depend on the app.state fallback.
+    await recover_pending_queue(session_manager.acp_session_manager)
     yield
     logger.info("Shutting down — all queue workers will finish current events.")
 
