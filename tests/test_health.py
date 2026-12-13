@@ -1,14 +1,26 @@
 """Tests for health and readiness check endpoints."""
 
 import asyncio
+import json
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from poker.health import _check_acp_health, _check_sqlite_health, register_health_routes
+from poker.health import (
+    _check_acp_health,
+    _check_sqlite_health,
+    _check_youtrack_health,
+    register_health_routes,
+)
+
+
+def _network_bomb(*args, **kwargs):
+    """Stand-in for ``httpx.AsyncClient`` that refuses to open connections."""
+    raise AssertionError("health tests must not open real HTTP connections")
 
 
 @pytest.fixture(autouse=True)
@@ -16,9 +28,17 @@ def _no_real_youtrack():
     """Health checks must never probe a real YouTrack instance.
 
     ``_check_youtrack_health`` imports ``get_config`` at call time; an empty
-    config makes it short-circuit to 'unconfigured' instead of doing HTTP.
+    config (no projects, no app-level base_url) makes it short-circuit to
+    'unconfigured' before any project-config loading or HTTP happens.  As a
+    second belt, ``httpx.AsyncClient`` is replaced with a bomb so a test that
+    reaches the probe path without installing its own mock fails loudly
+    instead of touching the network.  Tests that exercise the probe path
+    patch ``httpx.AsyncClient`` themselves (the inner patch wins).
     """
-    with patch("poker.config.get_config", return_value={"youtrack": {}}):
+    with (
+        patch("poker.config.get_config", return_value={"youtrack": {}}),
+        patch("httpx.AsyncClient", _network_bomb),
+    ):
         yield
 
 
@@ -158,3 +178,236 @@ class TestCheckFunctions:
             result = _check_acp_health()
         assert result["status"] == "error"
         assert "planner" in result["detail"]
+
+
+_TELEMETRY_SUFFIX = "/api/admin/telemetry"
+
+
+def _fake_async_client(responses: dict[str, object]):
+    """Build a stand-in for ``httpx.AsyncClient`` (no real network).
+
+    Returns ``(factory, probed)``.  Patching ``httpx.AsyncClient`` with
+    ``factory`` makes every instantiation yield an async context manager
+    whose ``get()`` appends the URL to ``probed`` and then returns a fake
+    response carrying the status code ``responses`` maps for that
+    instance's base_url — or raises the mapped exception.  A probe of an
+    unknown base_url fails loudly.
+    """
+    probed: list[str] = []
+
+    class _FakeClient:
+        async def get(self, url: str, **kwargs):
+            probed.append(url)
+            base_url = url.removesuffix(_TELEMETRY_SUFFIX)
+            if base_url not in responses:
+                raise AssertionError(f"unexpected YouTrack probe: {url}")
+            outcome = responses[base_url]
+            if isinstance(outcome, Exception):
+                raise outcome
+            resp = MagicMock()
+            resp.status_code = outcome
+            return resp
+
+    def factory(*args, **kwargs):
+        ctx = MagicMock()
+        ctx.__aenter__ = AsyncMock(return_value=_FakeClient())
+        ctx.__aexit__ = AsyncMock(return_value=False)
+        return ctx
+
+    return factory, probed
+
+
+class TestCheckYoutrackHealth:
+    """Per-project YouTrack probing in ``_check_youtrack_health`` (PKR-76)."""
+
+    @pytest.mark.asyncio
+    async def test_project_base_url_probed_without_global_config(self, tmp_path):
+        """Regression (PKR-76): ``youtrack.base_url`` from a project's
+        ``.poker.user.json`` must be probed even when the global config.json
+        defines no YouTrack section at all.
+
+        The old check resolved base_url only from the global config, so the
+        standard per-project layout reported 'unconfigured' forever without
+        ever attempting a probe.
+        """
+        project = tmp_path / "proj"
+        project.mkdir()
+        (project / ".poker.user.json").write_text(
+            json.dumps({"youtrack": {"base_url": "http://yt-one:8080"}})
+        )
+
+        factory, probed = _fake_async_client({"http://yt-one:8080": 401})
+        with (
+            patch(
+                "poker.config.get_config",
+                return_value={"projects": {"PRJ": str(project)}},
+            ),
+            patch("httpx.AsyncClient", factory),
+        ):
+            result = await _check_youtrack_health()
+
+        assert probed == ["http://yt-one:8080/api/admin/telemetry"]
+        assert result["status"] == "healthy"
+        assert result["instances"] == {"http://yt-one:8080": {"status": "healthy"}}
+
+    @pytest.mark.asyncio
+    async def test_multiple_projects_each_probed_once(self, tmp_path):
+        """Every project's effective base_url is probed, with per-instance
+        results; the top-level status is the worst one seen (here: a 500 on
+        one instance outranks a healthy 401 on the other)."""
+        root = tmp_path / "projects"
+        projects = {}
+        for pid, base_url in (("PRA", "http://yt-a:8080"), ("PRB", "http://yt-b:8080")):
+            pdir = root / pid
+            pdir.mkdir(parents=True)
+            (pdir / ".poker.user.json").write_text(
+                json.dumps({"youtrack": {"base_url": base_url}})
+            )
+            projects[pid] = str(pdir)
+
+        factory, probed = _fake_async_client({"http://yt-a:8080": 401, "http://yt-b:8080": 500})
+        with (
+            patch("poker.config.get_config", return_value={"projects": projects}),
+            patch("httpx.AsyncClient", factory),
+        ):
+            result = await _check_youtrack_health()
+
+        assert sorted(probed) == [
+            "http://yt-a:8080/api/admin/telemetry",
+            "http://yt-b:8080/api/admin/telemetry",
+        ]
+        assert result["status"] == "error"
+        assert result["instances"] == {
+            "http://yt-a:8080": {"status": "healthy"},
+            "http://yt-b:8080": {"status": "error", "detail": "HTTP 500"},
+        }
+
+    @pytest.mark.asyncio
+    async def test_project_without_base_url_falls_back_to_app_default(self, tmp_path):
+        """A project whose .poker.user.json omits youtrack.base_url is probed
+        against the app-level config.json default — same resolution as the
+        lifespan in poker.main."""
+        project = tmp_path / "proj"
+        project.mkdir()
+        (project / ".poker.user.json").write_text(
+            json.dumps({"youtrack": {"auth": {"header": "X-YouTrack-Token", "token": "s"}}})
+        )
+
+        factory, probed = _fake_async_client({"http://yt-default:8080": 401})
+        with (
+            patch(
+                "poker.config.get_config",
+                return_value={
+                    "youtrack": {"base_url": "http://yt-default:8080"},
+                    "projects": {"PRJ": str(project)},
+                },
+            ),
+            patch("httpx.AsyncClient", factory),
+        ):
+            result = await _check_youtrack_health()
+
+        assert probed == ["http://yt-default:8080/api/admin/telemetry"]
+        assert result["status"] == "healthy"
+        assert result["instances"] == {"http://yt-default:8080": {"status": "healthy"}}
+
+    @pytest.mark.asyncio
+    async def test_identical_base_urls_probed_once(self, tmp_path):
+        """Two projects pointing at the same YouTrack instance are probed a
+        single time; a project with no .poker.user.json and no app-level
+        default contributes nothing."""
+        shared = tmp_path / "shared"
+        bare = tmp_path / "bare"
+        shared.mkdir()
+        bare.mkdir()
+        (shared / ".poker.user.json").write_text(
+            json.dumps({"youtrack": {"base_url": "http://yt-shared:8080"}})
+        )
+        other = tmp_path / "other"
+        other.mkdir()
+        (other / ".poker.user.json").write_text(
+            json.dumps({"youtrack": {"base_url": "http://yt-shared:8080"}})
+        )
+
+        factory, probed = _fake_async_client({"http://yt-shared:8080": 401})
+        with (
+            patch(
+                "poker.config.get_config",
+                return_value={
+                    "projects": {"A": str(shared), "B": str(other), "C": str(bare)}
+                },
+            ),
+            patch("httpx.AsyncClient", factory),
+        ):
+            result = await _check_youtrack_health()
+
+        assert probed == ["http://yt-shared:8080/api/admin/telemetry"]
+        assert result["status"] == "healthy"
+        assert result["instances"] == {"http://yt-shared:8080": {"status": "healthy"}}
+
+    @pytest.mark.asyncio
+    async def test_unreachable_instance_does_not_cancel_others(self, tmp_path):
+        """A timeout on one instance is reported as unreachable for that
+        instance only; the other probe still runs and unreachable outranks
+        healthy in the top-level status."""
+        projects = {}
+        for pid, base_url in (("PSLOW", "http://yt-slow:8080"), ("POK", "http://yt-ok:8080")):
+            pdir = tmp_path / pid
+            pdir.mkdir()
+            (pdir / ".poker.user.json").write_text(
+                json.dumps({"youtrack": {"base_url": base_url}})
+            )
+            projects[pid] = str(pdir)
+
+        factory, probed = _fake_async_client(
+            {"http://yt-slow:8080": httpx.TimeoutException("timed out"), "http://yt-ok:8080": 401}
+        )
+        with (
+            patch("poker.config.get_config", return_value={"projects": projects}),
+            patch("httpx.AsyncClient", factory),
+        ):
+            result = await _check_youtrack_health()
+
+        assert len(probed) == 2
+        assert result["status"] == "unreachable"
+        assert result["instances"]["http://yt-slow:8080"] == {
+            "status": "unreachable",
+            "detail": "Connection timed out",
+        }
+        assert result["instances"]["http://yt-ok:8080"] == {"status": "healthy"}
+
+    @pytest.mark.asyncio
+    async def test_unconfigured_when_no_base_url_anywhere(self, tmp_path):
+        """Projects exist but no base_url resolves (no app default, no
+        project override) → unconfigured, and no probe is attempted."""
+        project = tmp_path / "proj"
+        project.mkdir()
+        (project / ".poker.user.json").write_text(
+            json.dumps({"youtrack": {"auth": {"header": "X-YouTrack-Token", "token": "s"}}})
+        )
+
+        factory, probed = _fake_async_client({})
+        with (
+            patch("poker.config.get_config", return_value={"projects": {"PRJ": str(project)}}),
+            patch("httpx.AsyncClient", factory),
+        ):
+            result = await _check_youtrack_health()
+
+        assert result == {"status": "unconfigured", "detail": "YouTrack base_url missing"}
+        assert probed == []
+
+    @pytest.mark.asyncio
+    async def test_unconfigured_when_no_projects(self):
+        """No projects in the config → unconfigured, even with an app-level
+        base_url present, and no probe is attempted."""
+        factory, probed = _fake_async_client({"http://yt-default:8080": 401})
+        with (
+            patch(
+                "poker.config.get_config",
+                return_value={"youtrack": {"base_url": "http://yt-default:8080"}},
+            ),
+            patch("httpx.AsyncClient", factory),
+        ):
+            result = await _check_youtrack_health()
+
+        assert result == {"status": "unconfigured", "detail": "YouTrack base_url missing"}
+        assert probed == []

@@ -56,17 +56,18 @@ def _check_acp_health() -> dict:
     return {"status": "ok"}
 
 
-async def _check_youtrack_health() -> dict:
-    """Verify YouTrack is reachable by probing the admin telemetry endpoint."""
-    from .config import get_config
+# Severity ranking for YouTrack instance probes, used to pick the worst
+# per-instance status for the top-level "status" key (higher = worse).
+_YOUTRACK_SEVERITY = {"healthy": 0, "error": 1, "unreachable": 2}
 
-    config = get_config()
-    yt_config = config.get("youtrack", {})
-    base_url = yt_config.get("base_url")
 
-    if not base_url:
-        return {"status": "unconfigured", "detail": "YouTrack base_url missing"}
+async def _probe_youtrack_instance(base_url: str) -> dict:
+    """Probe one YouTrack instance via its admin telemetry endpoint.
 
+    HTTP 401 means the instance demands auth — it is alive, so healthy.
+    Any other HTTP status is an error; timeouts and connection failures
+    are unreachable.
+    """
     import httpx
 
     url = f"{base_url.rstrip('/')}/api/admin/telemetry"
@@ -80,6 +81,74 @@ async def _check_youtrack_health() -> dict:
         return {"status": "unreachable", "detail": "Connection timed out"}
     except Exception as exc:
         return {"status": "unreachable", "detail": str(exc)}
+
+
+async def _check_youtrack_health() -> dict:
+    """Check every configured YouTrack instance and aggregate the results.
+
+    The effective ``youtrack.base_url`` is resolved per project exactly the
+    way ``poker.main``'s lifespan does it: the project's ``.poker.user.json``
+    overrides the app-level ``config.json`` default.  Each distinct instance
+    is probed exactly once (see ``_probe_youtrack_instance``).
+
+    Returns either::
+
+        {"status": "unconfigured", "detail": "YouTrack base_url missing"}
+
+    when no project exists or no base_url is resolvable anywhere, or::
+
+        {"status": <worst>, "instances": {base_url: {"status": ..., "detail": ...}}}
+
+    where ``status`` is ``"healthy"`` when every instance probe is healthy,
+    otherwise the most severe status seen, ranked
+    ``unreachable`` > ``error`` > ``healthy``.
+    """
+    from .config import get_config
+
+    config = get_config()
+    projects = config.get("projects", {})
+    app_base_url = (config.get("youtrack") or {}).get("base_url")
+
+    if not projects:
+        return {"status": "unconfigured", "detail": "YouTrack base_url missing"}
+
+    # Lazy import: poker.main imports this module at startup, so a
+    # module-level import here would be circular.  _load_user_config keeps
+    # the resolution semantics identical to the lifespan without coupling to
+    # load_project_poker_config's agent validation.
+    from .main import _load_user_config
+
+    candidates: list[str] = []
+    for project_path in projects.values():
+        user_config = _load_user_config(project_path) or {}
+        base_url = (user_config.get("youtrack") or {}).get("base_url") or app_base_url
+        if base_url:
+            candidates.append(base_url)
+
+    # Probe each distinct instance once; dict.fromkeys preserves config order.
+    base_urls = list(dict.fromkeys(candidates))
+    if not base_urls:
+        return {"status": "unconfigured", "detail": "YouTrack base_url missing"}
+
+    # return_exceptions=True: one instance's failure can't cancel the others.
+    results = await asyncio.gather(
+        *(_probe_youtrack_instance(url) for url in base_urls),
+        return_exceptions=True,
+    )
+
+    instances: dict[str, dict] = {}
+    for url, result in zip(base_urls, results):
+        if isinstance(result, dict):
+            instances[url] = result
+        else:  # defensive: gather captured a BaseException from a probe
+            instances[url] = {"status": "unreachable", "detail": str(result)}
+
+    worst = "healthy"
+    for info in instances.values():
+        if _YOUTRACK_SEVERITY[info["status"]] > _YOUTRACK_SEVERITY[worst]:
+            worst = info["status"]
+
+    return {"status": worst, "instances": instances}
 
 
 @_router.get("/health")
