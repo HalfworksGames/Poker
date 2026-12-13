@@ -564,6 +564,115 @@ class TestWebhookIdempotency:
         assert len(rows) == 2, "id-less comments must stay insertable (no dedupe)"
 
 
+# -- Malformed body tests (PKR-67) --------------------------------------------
+
+class TestMalformedBody:
+    """Regression tests for PKR-67: a malformed webhook body must be a 400
+    client error, never a 500.
+
+    Two failure modes used to escape the handler as unhandled exceptions:
+
+    1. ``await request.json()`` raises on invalid JSON — and on invalid
+       UTF-8, since json.loads decodes bytes.
+    2. A syntactically valid but non-object body (array, string, number,
+       null) parses fine, then crashes on ``payload.get(...)``.
+
+    Uses ``live_client`` (raise_server_exceptions=False) so the pre-fix 500
+    surfaces as an inspectable response, and the real enqueue path so the
+    "no side effects" guarantee is checked against the actual queue table.
+    """
+
+    def _post_raw(self, c, body: bytes, secret=WEBHOOK_SECRET):
+        """POST *body* verbatim with a JSON content type and the given secret."""
+        return c.post(
+            "/webhook/youtrack",
+            content=body,
+            headers={WEBHOOK_SECRET_HEADER: secret, "Content-Type": "application/json"},
+        )
+
+    def _post_json(self, c, payload):
+        return c.post("/webhook/youtrack", json=payload,
+                      headers={WEBHOOK_SECRET_HEADER: WEBHOOK_SECRET})
+
+    def test_malformed_json_returns_400_not_500(self, live_client):
+        """Truncated JSON must be rejected as a client error — and the 400
+        must leave no side effects: nothing enqueued, no worker kicked."""
+        c, mocks = live_client
+        resp = self._post_raw(c, b'{"event": "commentAdded", ')
+        assert resp.status_code == 400, f"malformed body returned {resp.status_code}, expected 400"
+        assert _queue_rows(mocks["db_path"]) == [], "rejected body must not enqueue anything"
+        assert mocks["worker"].call_count == 0
+
+    def test_invalid_utf8_body_returns_400_not_500(self, live_client):
+        """Invalid UTF-8 raises UnicodeDecodeError inside json.loads — also
+        a client error, not a 500."""
+        c, mocks = live_client
+        resp = self._post_raw(c, b'{"event": "\xff\xfe"}')
+        assert resp.status_code == 400, f"invalid UTF-8 body returned {resp.status_code}, expected 400"
+        assert _queue_rows(mocks["db_path"]) == []
+        assert mocks["worker"].call_count == 0
+
+    def test_json_array_body_returns_400(self, live_client):
+        """Valid JSON but a non-object payload must not reach payload.get()."""
+        c, mocks = live_client
+        resp = self._post_raw(c, b'[{"event": "commentAdded"}]')
+        assert resp.status_code == 400, f"array body returned {resp.status_code}, expected 400"
+        assert _queue_rows(mocks["db_path"]) == []
+        assert mocks["worker"].call_count == 0
+
+    def test_json_string_body_returns_400(self, live_client):
+        c, mocks = live_client
+        resp = self._post_raw(c, b'"just a string"')
+        assert resp.status_code == 400, f"string body returned {resp.status_code}, expected 400"
+        assert _queue_rows(mocks["db_path"]) == []
+
+    def test_json_number_body_returns_400(self, live_client):
+        c, mocks = live_client
+        resp = self._post_raw(c, b"42")
+        assert resp.status_code == 400, f"number body returned {resp.status_code}, expected 400"
+        assert _queue_rows(mocks["db_path"]) == []
+
+    def test_json_null_body_returns_400(self, live_client):
+        c, mocks = live_client
+        resp = self._post_raw(c, b"null")
+        assert resp.status_code == 400, f"null body returned {resp.status_code}, expected 400"
+        assert _queue_rows(mocks["db_path"]) == []
+
+    def test_error_body_is_json_shaped_like_other_handler_errors(self, live_client):
+        """The 400 must carry a JSON error body in the same shape as the
+        handler's other client errors (HTTPException → {"detail": ...})."""
+        c, mocks = live_client
+        resp = self._post_raw(c, b"{not json")
+        assert resp.status_code == 400
+        assert resp.headers["content-type"].startswith("application/json")
+        data = resp.json()
+        assert isinstance(data, dict)
+        assert isinstance(data.get("detail"), str) and data["detail"]
+
+    def test_malformed_body_with_bad_secret_still_400(self, live_client):
+        """Body parsing runs before the project-local auth check (the auth
+        config itself comes from the project key inside the payload, so
+        auth cannot run first). A malformed delivery therefore never reaches
+        auth: it gets 400 regardless of the secret, disclosing nothing the
+        sender does not already know."""
+        c, mocks = live_client
+        resp = self._post_raw(c, b"{not json", secret="wrong-secret")
+        assert resp.status_code == 400, f"malformed body + bad secret returned {resp.status_code}, expected 400"
+        assert _queue_rows(mocks["db_path"]) == []
+
+    def test_valid_payload_still_queued(self, live_client):
+        """Control: the guard must not disturb the happy path — a well-formed
+        payload with a valid secret still routes and enqueues."""
+        c, mocks = live_client
+        payload = _sample_payload(comment_text="@planner go", author_login="bob")
+        resp = self._post_json(c, payload)
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["status"] == "queued"
+        assert [r["role"] for r in data["roles"]] == ["planner"]
+        assert _queue_rows(mocks["db_path"]) == [("PRI-42", "planner", "pending")]
+
+
 # -- Edge cases --------------------------------------------------------------
 
 class TestEdgeCases:

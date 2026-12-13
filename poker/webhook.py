@@ -120,7 +120,32 @@ def _scan_mentions(comment_text: str, agent_logins: list[str]) -> list[str]:
 
 
 async def handle_youtrack_webhook(request: Request):
-    payload = await request.json()
+    # PKR-67: guard the body before anything else touches it.  Both failure
+    # modes below used to escape as unhandled exceptions (500) instead of a
+    # 400 client error: ``request.json()`` raises on invalid JSON — and on
+    # invalid UTF-8, since json.loads decodes bytes (both ValueError
+    # subclasses) — and a syntactically valid but non-object body (array,
+    # string, number, null) then crashes on ``payload.get(...)``.  The guard
+    # sits above every field access, config lookup, auth check, and enqueue,
+    # so a rejected body leaves no side effects.  Parsing deliberately stays
+    # ahead of auth: the project-local auth config is resolved from the
+    # project key inside the payload, so auth cannot run first.
+    try:
+        payload = await request.json()
+    except ValueError as exc:
+        # json.JSONDecodeError and UnicodeDecodeError are both ValueError.
+        logger.warning("Rejecting webhook — malformed JSON body: %s", exc)
+        raise HTTPException(status_code=400, detail="Malformed JSON body") from exc
+
+    if not isinstance(payload, dict):
+        logger.warning(
+            "Rejecting webhook — payload is %s, expected a JSON object",
+            type(payload).__name__,
+        )
+        raise HTTPException(
+            status_code=400,
+            detail="Webhook payload must be a JSON object",
+        )
 
     event      = payload.get("event")
     issue_id   = payload.get("id")
