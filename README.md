@@ -4,29 +4,7 @@ A lightweight webhook middleware that bridges **JetBrains YouTrack** and AI codi
 
 ---
 
-## Architecture
-
-```
-┌───────────────────────────────┐
-│  YouTrack (Docker Container)  │
-└──────────────┬────────────────┘
-               │ HTTP POST Webhook
-               ▼
-┌───────────────────────────────┐
-│       Agent Poker             │
-│       (port 9000)             │
-│                               │
-│  Webhook → Filter → Route →   │
-│  Queue → ACP Session → Kimi   │
-└──────────────┬────────────────┘
-               │ ACP (JSON-RPC over stdio)
-               ▼
-┌───────────────────────────────┐
-│       Kimi (ACP mode)         │
-└───────────────────────────────┘
-```
-
-### How Routing Works
+## How Routing Works
 
 Poker dispatches events when a comment mentions an agent's YouTrack login:
 
@@ -60,6 +38,7 @@ Poker looks for the configuration file in the current working directory.
 | Field | Description |
 |-------|-------------|
 | `acp.command` | Command to launch the ACP-compatible agent. Default: `["kimi", "acp"]`. |
+| `acp.timeout` | Timeout in seconds for ACP agent requests. Default: `300.0`. |
 | `projects` | Map of YouTrack project keys to local absolute directory paths. |
 
 ### Project Config (`.poker.json`)
@@ -202,7 +181,7 @@ docker run -d --name youtrack --add-host host.docker.internal:host-gateway [addi
 
 Each agent authenticates to YouTrack using its own token. Poker injects the token into the agent's subprocess environment at spawn time.
 
-1. **In Kimi Code MCP configuration** (`~/.config/kimi/mcp.json` or equivalent), configure the YouTrack MCP server to read the token from an environment variable instead of a hardcoded value:
+1. **In Kimi Code MCP configuration** (`~/.kimi-code/mcp.json` or equivalent), configure the YouTrack MCP server to read the token from an environment variable instead of a hardcoded value:
 
    ```json
    {
@@ -232,7 +211,7 @@ This setup ensures each agent authenticates as itself when communicating with Yo
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-pip install fastapi uvicorn
+pip install -r requirements.txt
 ```
 
 ### Start the Server
