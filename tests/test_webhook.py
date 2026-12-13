@@ -1,6 +1,7 @@
 """Tests for the webhook handler — routing, filtering, and prompt generation."""
 
 import json
+import sqlite3
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -22,20 +23,41 @@ def _make_app() -> FastAPI:
 
 def _sample_payload(event="commentAdded", comment_text="", author_login="bob",
                     issue_id="PRI-42", summary="Test issue", project_key="PRI",
-                    project_path="/nonexistent"):
+                    project_path="/nonexistent", comment_id=None):
+    comment = {
+        "text": comment_text,
+        "author": {"login": author_login, "fullName": "Alice Admin"},
+    }
+    if comment_id is not None:
+        # YouTrack comment entities carry their stable id as "$id"
+        comment["$id"] = comment_id
     return {
         "event": event,
         "id": issue_id,
         "summary": summary,
         "project": {"key": project_key},
         "timestamp": "2026-10-11T12:00:00.000Z",
-        "comments": [
-            {
-                "text": comment_text,
-                "author": {"login": author_login, "fullName": "Alice Admin"},
-            }
-        ],
+        "comments": [comment],
     }
+
+
+def _queue_rows(db_path, project_id="PRI"):
+    """Return all queue rows for *project_id* as (ticket_id, agent_login, status).
+
+    An uninitialized database (no queue table yet) counts as zero rows —
+    nothing was stranded in it.
+    """
+    conn = sqlite3.connect(str(db_path))
+    try:
+        try:
+            return conn.execute(
+                "SELECT ticket_id, agent_login, status FROM queue WHERE project_id = ? ORDER BY id",
+                (project_id,),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            return []
+    finally:
+        conn.close()
 
 
 @pytest.fixture()
@@ -77,6 +99,50 @@ def client(tmp_project):
             "poker_config": mock_poker_config,
             "enqueue": mock_enqueue,
             "worker": mock_worker,
+        }
+
+
+@pytest.fixture()
+def live_client(tmp_project, db_path):
+    """TestClient exercising the REAL ``enqueue_event`` against the isolated
+    test database (the autouse ``_isolate_db`` fixture points persistence at
+    *db_path*) — used by the PKR-66 idempotency tests, which must observe
+    actual queue rows rather than a mocked enqueue.
+
+    ``raise_server_exceptions=False`` so a handler error surfaces as an
+    inspectable 500 response instead of re-raising inside the test.
+    """
+    app = _make_app()
+    mock_sm = MagicMock()
+    with patch("poker.config.load_config") as mock_config, \
+         patch("poker.webhook.load_project_poker_config") as mock_poker_config, \
+         patch("poker.webhook.start_queue_worker") as mock_worker, \
+         patch("poker.main.get_acp_from_app_state", return_value=mock_sm):
+
+        mock_config.return_value = {
+            "acp": {"command": ["kimi", "acp"]},
+            "youtrack": {
+                "base_url": "http://localhost:8080",
+                "auth": {"header": "X-YouTrack-Token", "token": "test-webhook-secret"},
+            },
+            "projects": {"PRI": str(tmp_project)},
+        }
+        mock_poker_config.return_value = {
+            "agents": [
+                {"login": "planner", "skills": ["youtrack", "planner"]},
+                {"login": "alice", "skills": ["youtrack", "reviewer"]},
+            ],
+            "youtrack": {
+                "auth": {"header": "X-YouTrack-Token", "token": "test-webhook-secret"},
+            },
+        }
+
+        client = TestClient(app, raise_server_exceptions=False)
+        yield client, {
+            "config": mock_config,
+            "poker_config": mock_poker_config,
+            "worker": mock_worker,
+            "db_path": db_path,
         }
 
 
@@ -270,7 +336,8 @@ class TestAgentMentionRouting:
         ones are reported in the response instead of vanishing."""
         c, mocks = client
 
-        async def flaky(project_id, ticket_id, agent_login, prompt, status="pending"):
+        async def flaky(project_id, ticket_id, agent_login, prompt, status="pending",
+                        comment_id=None, event=None):
             return -1 if agent_login == "planner" else 1
 
         mocks["enqueue"].side_effect = flaky
@@ -384,6 +451,117 @@ class TestEnqueueAndPrompt:
         assert resp.status_code == 200
         assert mocks["worker"].call_count == 1
         assert mocks["worker"].call_args[0][0] == "PRI"
+
+
+# -- Idempotency tests (PKR-66) -----------------------------------------------
+
+class TestWebhookIdempotency:
+    """Regression tests for duplicate webhook deliveries.
+
+    Two gaps are pinned here:
+
+    1. ACP dependency resolution used to run *after* enqueueing, so a
+       failure (e.g. session manager not initialised during startup)
+       returned 500 with the event already stranded in the queue — and
+       YouTrack's retry then enqueued it a second time.
+    2. Nothing deduped replays of the same delivery (network blips,
+       YouTrack retries), so the agent ran twice.
+    """
+
+    def _post(self, c, payload):
+        return c.post("/webhook/youtrack", json=payload,
+                      headers={WEBHOOK_SECRET_HEADER: WEBHOOK_SECRET})
+
+    def test_dependency_failure_does_not_strand_queue_events(self, live_client):
+        """If ACP dependencies cannot be resolved, NO event may be enqueued:
+        the 500 must leave the queue untouched so YouTrack's retry starts
+        from a clean slate instead of duplicating work."""
+        c, mocks = live_client
+        payload = _sample_payload(comment_text="@planner go", comment_id="c-strand-1")
+        with patch("poker.webhook.get_acp_dependencies",
+                   side_effect=RuntimeError("ACP session manager not initialised")):
+            resp = self._post(c, payload)
+        assert resp.status_code == 500
+        assert _queue_rows(mocks["db_path"]) == [], (
+            "event stranded in the queue despite dependency failure — "
+            "YouTrack's retry would duplicate it"
+        )
+
+    def test_replayed_webhook_does_not_duplicate_queue_row(self, live_client):
+        """Replaying the identical delivery (same event, same comment id)
+        must not create a second queue row — the agent would run twice."""
+        c, mocks = live_client
+        payload = _sample_payload(comment_text="@planner go", comment_id="c-replay-1")
+
+        resp1 = self._post(c, payload)
+        assert resp1.status_code == 200
+        assert resp1.json()["status"] == "queued"
+
+        resp2 = self._post(c, payload)
+        assert resp2.status_code == 200, "a duplicate delivery must not error out"
+
+        rows = _queue_rows(mocks["db_path"])
+        assert len(rows) == 1, f"replayed webhook duplicated the queue row: {rows}"
+
+    def test_duplicate_delivery_is_reported_as_deduplicated(self, live_client):
+        """The replay response marks the agent as deduplicated (queue_id 0)
+        and still kicks the worker, so the existing queue row gets processed
+        even if the first worker already exited."""
+        c, mocks = live_client
+        payload = _sample_payload(comment_text="@planner go", comment_id="c-dedup-1")
+        self._post(c, payload)
+        resp2 = self._post(c, payload)
+        assert resp2.status_code == 200
+        data = resp2.json()
+        assert data["status"] == "queued"
+        assert data["roles"][0]["role"] == "planner"
+        assert data["roles"][0]["deduplicated"] is True
+        assert mocks["worker"].call_count == 2
+
+    def test_replay_after_dependency_failure_enqueues_exactly_once(self, live_client):
+        """The full PKR-66 scenario: first delivery 500s on missing ACP
+        dependencies without enqueuing; YouTrack retries once dependencies
+        are up; exactly one queue row results."""
+        c, mocks = live_client
+        payload = _sample_payload(comment_text="@planner go", comment_id="c-retry-1")
+
+        with patch("poker.webhook.get_acp_dependencies",
+                   side_effect=RuntimeError("ACP session manager not initialised")):
+            resp1 = self._post(c, payload)
+        assert resp1.status_code == 500
+        assert _queue_rows(mocks["db_path"]) == []
+
+        resp2 = self._post(c, payload)
+        assert resp2.status_code == 200
+        assert resp2.json()["status"] == "queued"
+
+        rows = _queue_rows(mocks["db_path"])
+        assert len(rows) == 1
+        assert rows[0] == ("PRI-42", "planner", "pending")
+
+    def test_comment_updated_after_comment_added_is_not_deduped(self, live_client):
+        """A comment EDIT reuses the same comment id but carries new content:
+        the dedupe key includes the event type, so commentUpdated must still
+        be enqueued after commentAdded for the same comment."""
+        c, mocks = live_client
+        added = _sample_payload(event="commentAdded", comment_text="@planner do A",
+                                comment_id="c-edit-1")
+        updated = _sample_payload(event="commentUpdated", comment_text="@planner do B",
+                                  comment_id="c-edit-1")
+        assert self._post(c, added).status_code == 200
+        assert self._post(c, updated).status_code == 200
+        rows = _queue_rows(mocks["db_path"])
+        assert len(rows) == 2, f"comment edit was wrongly deduped: {rows}"
+
+    def test_comment_without_id_falls_back_to_no_dedupe(self, live_client):
+        """Payloads whose comments carry no stable id cannot be deduped —
+        documented fallback: every delivery is enqueued (never dropped)."""
+        c, mocks = live_client
+        payload = _sample_payload(comment_text="@planner go")  # no comment_id
+        assert self._post(c, payload).status_code == 200
+        assert self._post(c, payload).status_code == 200
+        rows = _queue_rows(mocks["db_path"])
+        assert len(rows) == 2, "id-less comments must stay insertable (no dedupe)"
 
 
 # -- Edge cases --------------------------------------------------------------

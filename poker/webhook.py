@@ -174,15 +174,23 @@ async def handle_youtrack_webhook(request: Request):
             agent_logins.add(login.lower())
     agent_logins = list(agent_logins)
 
-    # Dispatch one event per (comment, mentioned agent) pair — every comment
-    # in the payload is scanned, not just comments[0].
-    queued_agents = []
+    # Collect one enqueue per (comment, mentioned agent) pair — every comment
+    # in the payload is scanned, not just comments[0].  Enqueueing happens in
+    # a second pass, only after the ACP dependencies resolved successfully
+    # (PKR-66), so a dependency failure can never strand events in the queue.
+    pending_enqueues: list[tuple[str, str, str | None, str]] = []
+    # Each entry: (routing login (lowercase), prompt, comment id, display login)
     enqueue_errors: list[str] = []
     any_mentioned = False
     for comment in comments:
         comment_text = comment.get("text", "")
         author_login = comment.get("author", {}).get("login", "")
         author_name = comment.get("author", {}).get("fullName", "Unknown")
+        # YouTrack comment entities carry a stable id ("$id" in the native
+        # payload, "id" in normalized ones).  It keys queue dedupe (PKR-66);
+        # comments without one are enqueued without dedupe — NULL never
+        # collides in the unique index, so nothing gets dropped.
+        comment_id = comment.get("$id") or comment.get("id")
 
         mentioned_logins = _scan_mentions(comment_text, agent_logins)
         if not mentioned_logins:
@@ -213,23 +221,59 @@ async def handle_youtrack_webhook(request: Request):
             # Normalize the routing key to lowercase — the ACP client
             # registry is keyed by lowercase login (main.py lifespan).  The
             # original-case login is kept in the prompt for display.
-            queue_id = await enqueue_event(project_id, issue_id, agent_login.lower(), prompt, "pending")
+            pending_enqueues.append((agent_login.lower(), prompt, comment_id, agent_login))
+
+    queued_agents: list[dict] = []
+    if pending_enqueues:
+        # Resolve ACP dependencies BEFORE the first enqueue (PKR-66): if this
+        # fails (e.g. session manager not initialised during startup), nothing
+        # is stranded in the queue and YouTrack's retry starts from a clean
+        # slate instead of enqueueing the same event twice.  Resolved once
+        # per request and passed to the queue worker below.
+        try:
+            acp_session_manager = get_acp_dependencies()
+        except Exception:
+            logger.exception(
+                "ACP dependencies unavailable — refusing to enqueue %d event(s) for %s; YouTrack will retry",
+                len(pending_enqueues), issue_id,
+            )
+            return JSONResponse(status_code=500, content={
+                "status": "error",
+                "event": event,
+                "issue": issue_id,
+                "reason": "ACP dependencies unavailable — events were not queued",
+            })
+
+        for routing_login, prompt, comment_id, display_login in pending_enqueues:
+            queue_id = await enqueue_event(
+                project_id, issue_id, routing_login, prompt, "pending",
+                comment_id=comment_id, event=event,
+            )
             if queue_id < 0:
                 # enqueue_event swallows DB errors and returns -1 — surface
                 # the failure instead of logging "Enqueued event -1" and
                 # dropping the event silently.
                 logger.error(
                     "Failed to enqueue event for %s (%s/%s) — DB error; not dispatching",
-                    agent_login, issue_id, project_id,
+                    display_login, issue_id, project_id,
                 )
-                enqueue_errors.append(agent_login)
+                enqueue_errors.append(display_login)
                 continue
-            logger.info("Enqueued event %s for %s (project=%s, agent=%s)", queue_id, issue_id, project_id, agent_login)
-            queued_agents.append({"role": agent_login, "queue_id": queue_id})
+            if queue_id == 0:
+                # Idempotent no-op: this exact delivery is already queued
+                # (YouTrack retry / duplicate webhook).  Not an error — the
+                # existing row will be processed; the worker is still kicked
+                # below in case the first worker already exited.
+                logger.info(
+                    "Duplicate delivery for %s (%s/%s) — already queued; skipping",
+                    display_login, issue_id, project_id,
+                )
+                queued_agents.append({"role": display_login, "queue_id": 0, "deduplicated": True})
+                continue
+            logger.info("Enqueued event %s for %s (project=%s, agent=%s)", queue_id, issue_id, project_id, display_login)
+            queued_agents.append({"role": display_login, "queue_id": queue_id, "deduplicated": False})
 
     if queued_agents:
-        # Resolve ACP dependencies via DI and pass them to the queue worker.
-        acp_session_manager = get_acp_dependencies()
         asyncio.create_task(start_queue_worker(project_id, acp_session_manager=acp_session_manager))
 
     if queued_agents:

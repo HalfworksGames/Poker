@@ -370,3 +370,188 @@ class TestDequeueGuard:
                 conn.execute = real_execute
         finally:
             p.DB_PATH = original
+
+
+class TestEnqueueIdempotency:
+    """PKR-66: enqueueing the same webhook delivery twice must not create
+    two queue rows — the dedupe key is
+    (project_id, ticket_id, agent_login, event, comment_id)."""
+
+    @pytest.mark.asyncio
+    async def test_duplicate_delivery_is_ignored(self, sample_db, db_path):
+        import poker.persistence as p
+        original = p.DB_PATH
+        p.DB_PATH = db_path
+
+        try:
+            id1 = await p.enqueue_event("PRI", "PRI-1", "planner", "prompt",
+                                        event="commentAdded", comment_id="c-1")
+            id2 = await p.enqueue_event("PRI", "PRI-1", "planner", "prompt",
+                                        event="commentAdded", comment_id="c-1")
+            assert id1 > 0
+            assert id2 == 0, "duplicate delivery must return 0 (ignored), not a new id"
+
+            conn = sqlite3.connect(str(db_path))
+            count = conn.execute(
+                "SELECT COUNT(*) FROM queue WHERE project_id = 'PRI' AND ticket_id = 'PRI-1'"
+            ).fetchone()[0]
+            conn.close()
+            assert count == 1
+        finally:
+            p.DB_PATH = original
+
+    @pytest.mark.asyncio
+    async def test_different_comment_ids_both_enqueue(self, sample_db, db_path):
+        import poker.persistence as p
+        original = p.DB_PATH
+        p.DB_PATH = db_path
+
+        try:
+            id1 = await p.enqueue_event("PRI", "PRI-1", "planner", "p1",
+                                        event="commentAdded", comment_id="c-1")
+            id2 = await p.enqueue_event("PRI", "PRI-1", "planner", "p2",
+                                        event="commentAdded", comment_id="c-2")
+            assert id1 > 0 and id2 > 0 and id2 != id1
+        finally:
+            p.DB_PATH = original
+
+    @pytest.mark.asyncio
+    async def test_comment_edit_after_add_is_not_deduped(self, sample_db, db_path):
+        """A comment UPDATE reuses the comment id but carries new content —
+        the event type is part of the dedupe key so edits still dispatch."""
+        import poker.persistence as p
+        original = p.DB_PATH
+        p.DB_PATH = db_path
+
+        try:
+            id1 = await p.enqueue_event("PRI", "PRI-1", "planner", "do A",
+                                        event="commentAdded", comment_id="c-1")
+            id2 = await p.enqueue_event("PRI", "PRI-1", "planner", "do B",
+                                        event="commentUpdated", comment_id="c-1")
+            assert id1 > 0 and id2 > 0 and id2 != id1
+        finally:
+            p.DB_PATH = original
+
+    @pytest.mark.asyncio
+    async def test_null_comment_id_never_dedupes(self, sample_db, db_path):
+        """Events without a comment id (legacy payloads) stay insertable:
+        NULLs are distinct in the unique index, so nothing is dropped."""
+        import poker.persistence as p
+        original = p.DB_PATH
+        p.DB_PATH = db_path
+
+        try:
+            id1 = await p.enqueue_event("PRI", "PRI-1", "planner", "p",
+                                        event="commentAdded", comment_id=None)
+            id2 = await p.enqueue_event("PRI", "PRI-1", "planner", "p",
+                                        event="commentAdded", comment_id=None)
+            assert id1 > 0 and id2 > 0 and id2 != id1
+        finally:
+            p.DB_PATH = original
+
+    @pytest.mark.asyncio
+    async def test_legacy_positional_call_still_works(self, sample_db, db_path):
+        """Callers that predate the dedupe columns (4 positional args, no
+        event/comment_id) keep working — they simply opt out of dedupe."""
+        import poker.persistence as p
+        original = p.DB_PATH
+        p.DB_PATH = db_path
+
+        try:
+            qid = await p.enqueue_event("PRI", "PRI-1", "planner", "prompt")
+            assert qid > 0
+        finally:
+            p.DB_PATH = original
+
+
+class TestLegacySchemaMigration:
+    """PKR-66: databases created before the dedupe columns existed must be
+    migrated in place — existing rows kept, dedupe working afterwards."""
+
+    # Hand-written pre-PKR-66 DDL (the only place a copy of the old schema
+    # is legitimate: it must NOT track _SCHEMA, or it would migrate itself).
+    _LEGACY_SCHEMA = """\
+PRAGMA journal_mode=WAL;
+
+CREATE TABLE IF NOT EXISTS sessions (
+    id             INTEGER PRIMARY KEY,
+    project_id     TEXT,
+    ticket_id      TEXT,
+    agent_login    TEXT,
+    acp_session_id TEXT,
+    created_at     TIMESTAMP,
+    last_active_at TIMESTAMP,
+    UNIQUE(project_id, ticket_id, agent_login)
+);
+
+CREATE TABLE IF NOT EXISTS queue (
+    id           INTEGER PRIMARY KEY,
+    project_id   TEXT,
+    ticket_id    TEXT,
+    agent_login  TEXT,
+    prompt       TEXT,
+    status       TEXT CHECK(status IN ('pending', 'running', 'completed', 'failed')),
+    enqueued_at  TIMESTAMP
+);
+"""
+
+    @pytest.mark.asyncio
+    async def test_legacy_db_is_migrated_in_place(self, db_path):
+        import poker.persistence as p
+
+        # Build a pre-PKR-66 database with one existing pending row.
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(db_path))
+        conn.executescript(self._LEGACY_SCHEMA)
+        conn.execute(
+            "INSERT INTO queue (project_id, ticket_id, agent_login, prompt, status, enqueued_at) "
+            "VALUES ('PRI', 'PRI-1', 'planner', 'old row', 'pending', '2026-01-01T00:00:00')"
+        )
+        conn.commit()
+        conn.close()
+
+        original = p.DB_PATH
+        p.DB_PATH = db_path
+        try:
+            # Opening the DB must migrate: add the dedupe columns + index.
+            await p._ensure_db()
+
+            conn = sqlite3.connect(str(db_path))
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(queue)")}
+            assert {"event", "comment_id"}.issubset(columns), f"missing dedupe columns: {columns}"
+
+            # The pre-existing row survived the migration untouched.
+            row = conn.execute(
+                "SELECT prompt, status FROM queue WHERE ticket_id = 'PRI-1'"
+            ).fetchone()
+            assert row == ("old row", "pending")
+            conn.close()
+
+            # Dedupe works on the migrated table.
+            id1 = await p.enqueue_event("PRI", "PRI-2", "planner", "new",
+                                        event="commentAdded", comment_id="c-1")
+            id2 = await p.enqueue_event("PRI", "PRI-2", "planner", "new",
+                                        event="commentAdded", comment_id="c-1")
+            assert id1 > 0 and id2 == 0
+        finally:
+            p.DB_PATH = original
+
+    @pytest.mark.asyncio
+    async def test_migration_is_idempotent(self, db_path):
+        """Re-opening an already-migrated DB must not fail or duplicate DDL."""
+        import poker.persistence as p
+
+        original = p.DB_PATH
+        p.DB_PATH = db_path
+        try:
+            await p._ensure_db()
+            await p.close_db()
+            await p._ensure_db()  # second open runs the migration again
+            conn = sqlite3.connect(str(db_path))
+            indexes = [row[0] for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'queue'"
+            )]
+            conn.close()
+            assert len(indexes) == len(set(indexes))
+        finally:
+            p.DB_PATH = original

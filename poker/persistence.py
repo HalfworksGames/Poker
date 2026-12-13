@@ -34,9 +34,38 @@ CREATE TABLE IF NOT EXISTS queue (
     agent_login  TEXT,
     prompt       TEXT,
     status       TEXT CHECK(status IN ('pending', 'running', 'completed', 'failed')),
-    enqueued_at  TIMESTAMP
+    enqueued_at  TIMESTAMP,
+    event        TEXT,
+    comment_id   TEXT
 );
 """
+
+# The delivery-dedupe index is NOT part of _SCHEMA: ``CREATE TABLE IF NOT
+# EXISTS`` leaves pre-existing (legacy) queue tables untouched, so the index
+# — which references the dedupe columns — can only be created after
+# _migrate_queue_dedupe() has added those columns to old databases.
+_DEDUPE_INDEX_SQL = """\
+CREATE UNIQUE INDEX IF NOT EXISTS uq_queue_delivery
+    ON queue (project_id, ticket_id, agent_login, event, comment_id);
+"""
+
+
+async def _migrate_queue_dedupe(conn: aiosqlite.Connection) -> None:
+    """Add the webhook-dedupe columns/index to pre-existing queue tables.
+
+    Databases created before the dedupe columns existed need an explicit
+    ``ALTER TABLE`` (``CREATE TABLE IF NOT EXISTS`` never alters a table).
+    The added columns are nullable and legacy rows keep NULL, which the
+    unique index simply ignores — SQLite treats NULLs as distinct, so
+    non-dedupable events remain insertable.  Idempotent: safe to run on
+    every connection warm-up.
+    """
+    cur = await conn.execute("PRAGMA table_info(queue)")
+    columns = {row[1] for row in await cur.fetchall()}
+    for column in ("event", "comment_id"):
+        if column not in columns:
+            await conn.execute(f"ALTER TABLE queue ADD COLUMN {column} TEXT")
+    await conn.execute(_DEDUPE_INDEX_SQL)
 
 
 # Module-level connection — created once, reused for the lifespan.
@@ -64,6 +93,7 @@ async def _ensure_db() -> aiosqlite.Connection:
         _db_conn = aiosqlite.connect(str(DB_PATH))
         await _db_conn  # warm up: start thread, connect to DB
         await _db_conn.executescript(_SCHEMA)
+        await _migrate_queue_dedupe(_db_conn)
         await _db_conn.commit()
     return _db_conn
 
@@ -153,16 +183,44 @@ async def update_session_active(project_id: str, ticket_id: str, agent_login: st
         logger.exception("Failed to update session active for %s (%s/%s)", ticket_id, project_id, agent_login)
 
 
-async def enqueue_event(project_id: str, ticket_id: str, agent_login: str, prompt: str, status: str = "pending") -> int:
-    """Insert an event into the queue. Returns the queue item id."""
+async def enqueue_event(
+    project_id: str,
+    ticket_id: str,
+    agent_login: str,
+    prompt: str,
+    status: str = "pending",
+    comment_id: str | None = None,
+    event: str | None = None,
+) -> int:
+    """Insert an event into the queue.
+
+    Returns the queue item id, **0** if an identical delivery is already
+    queued, or **-1** on a database error.
+
+    Idempotency (PKR-66): *event* and *comment_id* identify the webhook
+    delivery.  ``INSERT OR IGNORE`` against the unique
+    ``(project_id, ticket_id, agent_login, event, comment_id)`` index makes
+    a replayed delivery a no-op returning 0 — the event is already in the
+    queue and will be processed.  The event type is part of the key so a
+    comment EDIT (commentUpdated reusing the comment's id) still dispatches
+    after its commentAdded.  Events without a *comment_id* are never
+    deduped: NULLs are distinct in the unique index, so payloads without a
+    stable comment id stay insertable (documented no-dedupe fallback).
+
+    Note: ``INSERT OR IGNORE`` also silences the status CHECK constraint —
+    callers must only pass valid statuses (all in-tree callers do).
+    """
     ts = _now_iso()
     conn = await _ensure_db()
     try:
         cursor = await conn.execute(
-            "INSERT INTO queue (project_id, ticket_id, agent_login, prompt, status, enqueued_at) VALUES (?, ?, ?, ?, ?, ?)",
-            (project_id, ticket_id, agent_login, prompt, status, ts),
+            "INSERT OR IGNORE INTO queue (project_id, ticket_id, agent_login, prompt, status, enqueued_at, event, comment_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (project_id, ticket_id, agent_login, prompt, status, ts, event, comment_id),
         )
         await conn.commit()
+        if cursor.rowcount == 0:
+            # Duplicate delivery of an event already in the queue.
+            return 0
         return cursor.lastrowid
     except Exception:
         logger.exception("Failed to enqueue event for %s (%s)", ticket_id, project_id)
