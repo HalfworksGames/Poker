@@ -84,23 +84,17 @@ def _isolate_db(db_path: Path, monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _uninitialise_acp():
-    """Reset the ACP session manager globals before and after every test.
+    """Reset the ACP session manager global before and after every test.
 
-    ``init_acp()`` updates ``poker.acp.session_manager.acp_session_manager``
-    but not the package-level re-export ``poker.acp.acp_session_manager``,
-    so both are reset here; production code reads either (the health check
-    reads the package attribute).
+    ``poker.acp.session_manager.acp_session_manager`` is the single live
+    binding that ``init_acp()`` rebinds and production code reads.
     """
-    import poker.acp
     from poker.acp import session_manager as sm_mod
 
-    saved_sm = sm_mod.acp_session_manager
-    saved_pkg = poker.acp.acp_session_manager
+    saved = sm_mod.acp_session_manager
     sm_mod.acp_session_manager = None
-    poker.acp.acp_session_manager = None
     yield
-    sm_mod.acp_session_manager = saved_sm
-    poker.acp.acp_session_manager = saved_pkg
+    sm_mod.acp_session_manager = saved
 
 
 @pytest.fixture(autouse=True)

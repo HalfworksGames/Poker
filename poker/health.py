@@ -34,7 +34,11 @@ def _check_sqlite_health() -> dict:
 
 def _check_acp_health() -> dict:
     """Verify the ACP session manager and its role clients are healthy."""
-    from .acp import acp_session_manager
+    # Import from the submodule, not the package: init_acp() rebinds the
+    # submodule global, and a function-level import re-fetches its current
+    # value on every call.  A package-level re-export would be a copy frozen
+    # at import time (always None here) — see PKR-82.
+    from .acp.session_manager import acp_session_manager
 
     if acp_session_manager is None:
         return {"status": "uninitialised"}
