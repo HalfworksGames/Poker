@@ -1,5 +1,6 @@
 import functools
 import json
+import os
 from pathlib import Path
 
 from .logging_config import get_logger
@@ -7,15 +8,90 @@ from .logging_config import get_logger
 logger = get_logger("poker.config")
 
 
+# Local config in the process CWD — highest precedence.
 CONFIG_PATH = Path("config.json")
+
+# System-wide operator defaults — lowest precedence. Module-level so tests
+# can redirect it (``monkeypatch.setattr(config, "ETC_CONFIG_PATH", ...)``).
+ETC_CONFIG_PATH = Path("/etc/poker/config.json")
+
+
+def global_config_paths() -> list[Path]:
+    """Return the global config layers in ascending precedence order.
+
+    Resolved at call time (reads ``XDG_CONFIG_HOME`` / ``HOME`` from the
+    environment), so tests can redirect the layers without touching the
+    real filesystem:
+
+    1. ``/etc/poker/config.json`` — system-wide operator defaults
+    2. ``$XDG_CONFIG_HOME/poker/config.json``, falling back to
+       ``~/.config/poker/config.json`` when ``XDG_CONFIG_HOME`` is unset
+
+    The local ``config.json`` in the CWD (``CONFIG_PATH``) is not part of
+    this list — it is always the highest-precedence layer and is loaded
+    separately by :func:`load_config`.
+    """
+    xdg_home = os.environ.get("XDG_CONFIG_HOME")
+    if xdg_home:
+        base = Path(xdg_home)
+    else:
+        base = Path.home() / ".config"
+    return [ETC_CONFIG_PATH, base / "poker" / "config.json"]
+
+
+def _load_global_layer(path: Path) -> dict | None:
+    """Load one global config layer.
+
+    Returns ``None`` when the file is missing (skipped silently) or when it
+    cannot be parsed — malformed global layers are logged and skipped so a
+    bad system-wide file can never crash startup.
+    """
+    if not path.is_file():
+        return None
+    try:
+        with open(path, "r") as f:
+            data = json.load(f)
+    except Exception as e:
+        logger.error("Failed to load global config %s: %s — skipping", path, e)
+        return None
+    if not isinstance(data, dict):
+        logger.error("Global config %s is not a JSON object — skipping", path)
+        return None
+    return data
 
 
 @functools.lru_cache(maxsize=64)
 def load_config() -> dict:
-    if not CONFIG_PATH.exists():
-        return {}
-    with open(CONFIG_PATH, "r") as f:
-        return json.load(f)
+    """Load the application config from layered files, deep-merged.
+
+    Layers are applied in ascending precedence, each deep-merged over the
+    previous one (see :func:`_deep_merge`): the global layers from
+    :func:`global_config_paths` first, then the local ``config.json`` in
+    the CWD, which wins on conflicts.
+
+    Missing files are skipped silently. A malformed file in a *global*
+    layer is logged and skipped. A malformed *local* file still raises —
+    that historical behavior is intentionally unchanged.
+    """
+    config: dict = {}
+    applied: list[str] = []
+    for path in global_config_paths():
+        data = _load_global_layer(path)
+        if data is None:
+            continue
+        config = _deep_merge(config, data)
+        applied.append(str(path))
+    if CONFIG_PATH.exists():
+        with open(CONFIG_PATH, "r") as f:
+            config = _deep_merge(config, json.load(f))
+        applied.append(str(CONFIG_PATH))
+    if applied:
+        logger.info(
+            "Config loaded (lowest → highest precedence): %s", " < ".join(applied)
+        )
+    else:
+        logger.debug("No config files found — using empty config")
+    return config
 
 
 def get_config() -> dict:
@@ -26,14 +102,14 @@ def get_config() -> dict:
     directly, which may change or be removed in future versions.
 
     The config is loaded once and cached indefinitely via ``lru_cache``.
-    Subsequent calls return the cached value without re-reading the file,
+    Subsequent calls return the cached value without re-reading the files,
     so on-disk changes will not be reflected until the process is restarted
     or the cache is cleared with ``load_config.cache_clear()``.
 
-    Returns an empty dict when the config file does not exist or when
-    parsing fails (the underlying ``load_config()`` swallows JSONDecodeError
-    and returns ``{}``). Callers should treat an empty result as "no config
-    configured" rather than an error.
+    Returns an empty dict when none of the config files exist. Callers
+    should treat an empty result as "no config configured" rather than an
+    error. A malformed *local* ``config.json`` raises (unchanged historical
+    behavior); malformed files in the global layers are logged and skipped.
     """
     return load_config()
 

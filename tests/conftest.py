@@ -106,6 +106,22 @@ def _clear_config_cache():
     yield
 
 
+@pytest.fixture(autouse=True)
+def _isolate_global_config(tmp_path: Path, monkeypatch):
+    """Keep the layered global config search hermetic for every test.
+
+    Points the ``/etc`` layer and the XDG layer at non-existent paths inside
+    the test's tmp directory, so the suite behaves identically on hosts that
+    have or lack a real ``/etc/poker/config.json`` or
+    ``~/.config/poker/config.json``. Tests that want their own global layers
+    can monkeypatch ``config.ETC_CONFIG_PATH`` / ``XDG_CONFIG_HOME`` again.
+    """
+    from poker import config
+
+    monkeypatch.setattr(config, "ETC_CONFIG_PATH", tmp_path / "etc-poker" / "config.json")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg-poker"))
+
+
 def pytest_sessionfinish(session, exitstatus):
     """Close the shared aiosqlite connection at session teardown so its
     background thread does not survive past the test run and cause a hang."""
