@@ -118,7 +118,10 @@ Create `.poker.user.json` inside each project directory to store secrets (gitign
 | `agents[].token` | YouTrack auth token for this agent. Injected as `YOUTRACK_AGENT_TOKEN` into the agent's subprocess environment. |
 
 > [!IMPORTANT]
-> Add `.poker.user.json` to `.gitignore` — it contains sensitive credentials.
+> - Add `.poker.user.json` to `.gitignore` — it contains sensitive credentials.
+> - The ACP server must support reading auth secrets from environment variables and be configured to read from `YOUTRACK_AGENT_TOKEN` so each agent can authenticate using a separate account.
+>   Otherwise, if the secret is hardcoded, all agents will share the same YouTrack user account which may cause the agents to have an identity crisis.
+>   Kimi Code supports it via the `bearerTokenEnvVar` key.
 
 ---
 
