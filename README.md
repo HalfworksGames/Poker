@@ -2,25 +2,11 @@
 
 A lightweight webhook middleware that bridges **JetBrains YouTrack** and AI coding agents via the **Agent Client Protocol (ACP)**. It receives event notifications from YouTrack, routes them to the correct agent based on `@<agent_login>` mentions, and manages persistent ACP sessions so each agent maintains context across interactions.
 
----
+## Getting Started
 
-## How Routing Works
+### Configuration
 
-Poker dispatches events when a comment mentions an agent's YouTrack login:
-
-1. **Agent mention** — If a comment contains `@<agent_login>` (e.g. `@qwen`), an event is dispatched to that agent.
-2. **Multiple mentions** — Each `@<agent_login>` mention dispatches independently. `@qwen @alice` creates two separate events.
-3. **Loop prevention** — The comment author is never dispatched for their own mentions.
-4. **Session persistence:** Each `(project, ticket, agent)` tuple maps to a persistent ACP session. Comments on the same ticket and agent resume the same conversation.
-5. **Agent-based sessions:** Each agent on each ticket gets its own session. Mentioning `@qwen` on ticket PRJ-123 dispatches to `qwen`'s session.
-
----
-
-# Getting Started
-
-## Configuration
-
-### Global Config (`config.json`)
+#### Global Config (`config.json`)
 
 Poker looks for `config.json` in up to three locations and **deep-merges** them, with later layers overriding earlier ones:
 
@@ -54,7 +40,7 @@ For the common local-only setup, just put `config.json` in the directory where y
 > [!NOTE]
 > `acp.command` also determines **which ACP server owns your agent sessions**. Session IDs are persisted per `(project, ticket, agent)` and resumed via `session/load` — switching to a different ACP server invalidates all existing sessions, because the new server does not recognize the stored IDs.
 
-### Project Config (`.poker.json`)
+#### Project Config (`.poker.json`)
 
 Create `.poker.json` inside each project directory to define agents and their skills:
 
@@ -83,7 +69,7 @@ Create `.poker.json` inside each project directory to define agents and their sk
 | `agents[].login` | YouTrack `@login` of the agent. Each login maps to exactly one agent. |
 | `agents[].skills` | List of skill names suggested to the agent. |
 
-### Per-project Secrets (`.poker.user.json`)
+#### Per-project Secrets (`.poker.user.json`)
 
 Create `.poker.user.json` inside each project directory to store secrets (gitignored). This file is deep-merged over `.poker.json` with user values taking precedence:
 
@@ -123,19 +109,17 @@ Create `.poker.user.json` inside each project directory to store secrets (gitign
 >   Otherwise, if the secret is hardcoded, all agents will share the same YouTrack user account which may cause the agents to have an identity crisis.
 >   Kimi Code supports it via the `bearerTokenEnvVar` key.
 
----
-
-## YouTrack Webhook Setup
+### YouTrack Webhook Setup
 
 YouTrack sends webhook notifications for events via the **Webhook Triggers** app.
 
-### Step 1: Enable Webhook Triggers
+#### Step 1: Enable Webhook Triggers
 
 1. Log in to YouTrack as an administrator.
 2. Navigate to **Administration** → **Apps** → **Webhook Triggers**.
 3. Select the **Projects** tab, click **Manage projects**, and add your target project(s).
 
-### Step 2: Set the Webhook Token (Authentication)
+#### Step 2: Set the Webhook Token (Authentication)
 
 Both YouTrack and Poker support a shared secret to authenticate webhook requests. This is configured **per-project** in `.poker.user.json` under `youtrack.auth`.
 
@@ -161,7 +145,7 @@ Both YouTrack and Poker support a shared secret to authenticate webhook requests
 
 The token must match on both sides. **Webhook auth is mandatory**: if `youtrack.auth` is not configured (or its `token` key is missing) in Poker, every webhook request is rejected with **401** — the server binds `0.0.0.0`, so silently accepting unauthenticated requests would let anyone who can reach the port trigger agent runs. The only way to disable authentication is the explicit opt-out: set `youtrack.auth.token` to an empty string (`""`). That is an intentional "I'm ok with no auth" choice, and Poker logs a loud one-time warning on the first unauthenticated request.
 
-### Step 3: Configure the Endpoint
+#### Step 3: Configure the Endpoint
 
 1. Go to your project → **Settings** → **Apps** → **Webhook Triggers**.
 2. In the **Settings** tab, enter the Poker endpoint in the **All events** field:
@@ -172,7 +156,7 @@ The token must match on both sides. **Webhook auth is mandatory**: if `youtrack.
 
 3. Save the settings.
 
-### Docker Connectivity
+#### Docker Connectivity
 
 If YouTrack runs in Docker, pass `--add-host host.docker.internal:host-gateway` so the container can reach the host:
 
@@ -217,9 +201,6 @@ Each agent authenticates to YouTrack using its own token. Poker injects the toke
 
 This setup ensures each agent authenticates as itself when communicating with YouTrack, rather than sharing a single identity.
 
-
----
-
 ## Running Poker
 
 ### Install Dependencies
@@ -243,8 +224,6 @@ uvicorn poker.main:app --host 0.0.0.0 --port 9000
 ```
 
 Poker persists state (sessions and event queue) in SQLite at `~/.cache/poker/poker.db`. Events are queued and processed by per-project workers, so the webhook returns immediately. Sessions survive server restarts — the next comment on an existing ticket resumes the same conversation.
-
----
 
 ## License
 
