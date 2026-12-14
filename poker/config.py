@@ -8,43 +8,38 @@ from .logging_config import get_logger
 logger = get_logger("poker.config")
 
 
-# Local config in the process CWD — highest precedence.
+# Config files in ascending precedence — later files override earlier ones.
+# ETC_CONFIG_PATH is a module constant so tests can redirect it.
 CONFIG_PATH = Path("config.json")
-
-# System-wide operator defaults — lowest precedence. Module-level so tests
-# can redirect it (``monkeypatch.setattr(config, "ETC_CONFIG_PATH", ...)``).
 ETC_CONFIG_PATH = Path("/etc/poker/config.json")
 
 
-def global_config_paths() -> list[Path]:
-    """Return the global config layers in ascending precedence order.
-
-    Resolved at call time (reads ``XDG_CONFIG_HOME`` / ``HOME`` from the
-    environment), so tests can redirect the layers without touching the
-    real filesystem:
+def config_paths() -> list[Path]:
+    """Return all config files in ascending precedence order.
 
     1. ``/etc/poker/config.json`` — system-wide operator defaults
     2. ``$XDG_CONFIG_HOME/poker/config.json``, falling back to
        ``~/.config/poker/config.json`` when ``XDG_CONFIG_HOME`` is unset
+    3. ``config.json`` in the current working directory — local overrides
 
-    The local ``config.json`` in the CWD (``CONFIG_PATH``) is not part of
-    this list — it is always the highest-precedence layer and is loaded
-    separately by :func:`load_config`.
+    Resolved at call time (reads ``XDG_CONFIG_HOME`` / ``HOME`` from the
+    environment), so tests can redirect the paths without touching the
+    real filesystem.
     """
     xdg_home = os.environ.get("XDG_CONFIG_HOME")
     if xdg_home:
         base = Path(xdg_home)
     else:
         base = Path.home() / ".config"
-    return [ETC_CONFIG_PATH, base / "poker" / "config.json"]
+    return [ETC_CONFIG_PATH, base / "poker" / "config.json", CONFIG_PATH]
 
 
-def _load_global_layer(path: Path) -> dict | None:
-    """Load one global config layer.
+def _load_config(path: Path) -> dict | None:
+    """Load one config file.
 
     Returns ``None`` when the file is missing (skipped silently) or when it
-    cannot be parsed — malformed global layers are logged and skipped so a
-    bad system-wide file can never crash startup.
+    cannot be used — malformed or non-object files are logged and skipped so
+    a broken config file can never crash startup.
     """
     if not path.is_file():
         return None
@@ -52,10 +47,10 @@ def _load_global_layer(path: Path) -> dict | None:
         with open(path, "r") as f:
             data = json.load(f)
     except Exception as e:
-        logger.error("Failed to load global config %s: %s — skipping", path, e)
+        logger.error("Failed to load config %s: %s — skipping", path, e)
         return None
     if not isinstance(data, dict):
-        logger.error("Global config %s is not a JSON object — skipping", path)
+        logger.error("Config %s is not a JSON object — skipping", path)
         return None
     return data
 
@@ -64,33 +59,20 @@ def _load_global_layer(path: Path) -> dict | None:
 def load_config() -> dict:
     """Load the application config from layered files, deep-merged.
 
-    Layers are applied in ascending precedence, each deep-merged over the
-    previous one (see :func:`_deep_merge`): the global layers from
-    :func:`global_config_paths` first, then the local ``config.json`` in
-    the CWD, which wins on conflicts.
+    Iterates :func:`config_paths` in order, deep-merging each file that
+    loads successfully over the accumulated config (see
+    :func:`_deep_merge`). Later files win on conflicts, so the local
+    ``config.json`` overrides user and system config.
 
-    Missing files are skipped silently. A malformed file in a *global*
-    layer is logged and skipped. A malformed *local* file still raises —
-    that historical behavior is intentionally unchanged.
+    Missing files are skipped silently; malformed files are logged and
+    skipped, so a broken config file can never crash startup — the
+    remaining files still apply.
     """
     config: dict = {}
-    applied: list[str] = []
-    for path in global_config_paths():
-        data = _load_global_layer(path)
-        if data is None:
-            continue
-        config = _deep_merge(config, data)
-        applied.append(str(path))
-    if CONFIG_PATH.exists():
-        with open(CONFIG_PATH, "r") as f:
-            config = _deep_merge(config, json.load(f))
-        applied.append(str(CONFIG_PATH))
-    if applied:
-        logger.info(
-            "Config loaded (lowest → highest precedence): %s", " < ".join(applied)
-        )
-    else:
-        logger.debug("No config files found — using empty config")
+    for path in config_paths():
+        data = _load_config(path)
+        if data is not None:
+            config = _deep_merge(config, data)
     return config
 
 
@@ -106,10 +88,11 @@ def get_config() -> dict:
     so on-disk changes will not be reflected until the process is restarted
     or the cache is cleared with ``load_config.cache_clear()``.
 
-    Returns an empty dict when none of the config files exist. Callers
+    Returns an empty dict when none of the config files exist or all are
+    unusable. Malformed files in any layer are logged and skipped, so a
+    broken config degrades to "no config" rather than crashing. Callers
     should treat an empty result as "no config configured" rather than an
-    error. A malformed *local* ``config.json`` raises (unchanged historical
-    behavior); malformed files in the global layers are logged and skipped.
+    error.
     """
     return load_config()
 

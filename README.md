@@ -30,7 +30,7 @@ Poker looks for `config.json` in up to three locations and **deep-merges** them,
 | 2 | `$XDG_CONFIG_HOME/poker/config.json` (falls back to `~/.config/poker/config.json` when `XDG_CONFIG_HOME` is unset) | Per-user defaults |
 | 3 | `./config.json` in the current working directory | Local overrides — highest precedence |
 
-Missing files are skipped silently. Deep merge combines nested objects key by key, so `/etc/poker/config.json` can provide system-wide defaults that a local `config.json` overrides selectively — you only need to specify what differs. A malformed file in the `/etc` or XDG location is logged and skipped so it cannot prevent the server from starting; a malformed local `config.json` is a hard error.
+Missing files are skipped silently. Deep merge combines nested objects key by key, so `/etc/poker/config.json` can provide system-wide defaults that a local `config.json` overrides selectively — you only need to specify what differs. A malformed file in any location is logged and skipped so it cannot prevent the server from starting — but the settings in a skipped file simply won't be applied.
 
 For the common local-only setup, just put `config.json` in the directory where you start Poker:
 

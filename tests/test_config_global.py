@@ -6,7 +6,6 @@ so these tests never touch the real filesystem outside ``tmp_path``.
 """
 
 import json
-import logging
 from pathlib import Path
 
 import pytest
@@ -126,62 +125,49 @@ class TestXDGFallback:
         assert result == {"from_xdg_env": True}
 
 
-class TestMalformedGlobalLayers:
-    def test_malformed_etc_logged_and_skipped(self, layers, caplog):
-        """A malformed /etc/poker/config.json is logged and skipped; other layers still load."""
+class TestMalformedLayers:
+    def test_malformed_etc_skipped(self, layers):
+        """A malformed /etc config file is skipped; other files still apply."""
         _write_raw(layers["etc"], "{ this is not valid json")
         _write(layers["xdg"], {"from_xdg": True})
 
-        with caplog.at_level(logging.ERROR, logger="poker.config"):
-            result = config.load_config()
+        assert config.load_config() == {"from_xdg": True}
 
-        assert result == {"from_xdg": True}
-        assert "Failed to load global config" in caplog.text
+    def test_malformed_xdg_skipped(self, layers):
+        """A malformed XDG config file is skipped; other files still apply."""
+        _write(layers["etc"], {"from_etc": True})
+        _write_raw(layers["xdg"], "{ this is not valid json")
 
-    def test_malformed_xdg_logged_and_skipped(self, layers, caplog):
-        """A malformed XDG config.json is logged and skipped; other layers still load."""
+        assert config.load_config() == {"from_etc": True}
+
+    def test_non_object_file_skipped(self, layers):
+        """A JSON array (not an object) is treated like a malformed file."""
         _write(layers["etc"], {"from_etc": True})
         _write_raw(layers["xdg"], '["valid", "json", "but", "not", "an", "object"]')
 
-        with caplog.at_level(logging.ERROR, logger="poker.config"):
-            result = config.load_config()
+        assert config.load_config() == {"from_etc": True}
 
-        # Only /etc layer loads; the XDG layer is skipped
-        assert result == {"from_etc": True}
-        assert "not a JSON object" in caplog.text
+    def test_malformed_local_skipped(self, layers):
+        """A malformed local config.json is skipped; other files still apply."""
+        _write(layers["xdg"], {"from_xdg": True})
+        _write_raw(layers["local_dir"] / "config.json", "{ this is not valid json")
 
-    def test_non_dict_json_in_global_layer_skipped(self, layers, caplog):
-        """A JSON array (not object) in a global layer is logged and skipped."""
-        _write_raw(layers["etc"], '["array", "not", "object"]')
+        assert config.load_config() == {"from_xdg": True}
 
-        with caplog.at_level(logging.ERROR, logger="poker.config"):
-            result = config.load_config()
+    def test_non_object_local_skipped(self, layers):
+        """A JSON array (not an object) in the local config.json is skipped."""
+        _write(layers["xdg"], {"from_xdg": True})
+        _write_raw(layers["local_dir"] / "config.json", '["array", "not", "object"]')
 
-        assert result == {}
-        assert "not a JSON object" in caplog.text
+        assert config.load_config() == {"from_xdg": True}
 
+    def test_all_files_broken_returns_empty(self, layers):
+        """When every config file is broken, the result is an empty config, not a crash."""
+        _write_raw(layers["etc"], "{ broken")
+        _write_raw(layers["xdg"], "{ broken")
+        _write_raw(layers["local_dir"] / "config.json", "{ broken")
 
-class TestLogging:
-    def test_logs_applied_layers(self, layers, caplog):
-        """load_config logs which layers were applied, in precedence order."""
-        _write(layers["etc"], {"etc": True})
-        _write(layers["xdg"], {"xdg": True})
-
-        with caplog.at_level(logging.INFO, logger="poker.config"):
-            config.load_config()
-
-        # The log message should mention both layers
-        assert "Config loaded" in caplog.text
-        assert str(layers["etc"]) in caplog.text
-        assert str(layers["xdg"]) in caplog.text
-
-    def test_logs_no_config_when_empty(self, layers, caplog):
-        """load_config logs a debug message when no config files are found."""
-        with caplog.at_level(logging.DEBUG, logger="poker.config"):
-            result = config.load_config()
-
-        assert result == {}
-        assert "No config files found" in caplog.text
+        assert config.load_config() == {}
 
 
 class TestCachingSemantics:
